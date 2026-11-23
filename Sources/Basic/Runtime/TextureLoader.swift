@@ -1037,7 +1037,7 @@ extension TextureLoader.Option {
 }
 
 /// 解码是同一渲染程序的首阶段；CV 桥接 owner 随 GPU 完成释放。
-private struct PreparedYCbCrDecode: C7FilterProtocol {
+struct PreparedYCbCrDecode: C7FilterProtocol {
     let decode: YCbCrPlaneDecodeFilter
     let size: C7Size
     let format: MTLPixelFormat

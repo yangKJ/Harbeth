@@ -269,6 +269,38 @@ final class RenderPlanCacheTests: XCTestCase {
         XCTAssertNotNil(HarbethContext.shared.cachedRenderPlan(for: "k-\(limit + 4)"))
     }
 
+    func testPreparedYCbCrDecodeDoesNotCacheOrRetainFrameOwner() throws {
+        final class Owner: NSObject {}
+        let luma = try makeTexture(width: 2, height: 2)
+        let chroma = try makeTexture(width: 1, height: 1)
+        weak var weakOwner: Owner?
+
+        do {
+            let owner = Owner()
+            weakOwner = owner
+            let decode = YCbCrPlaneDecodeFilter(
+                layout: .biPlanar,
+                conversionMatrix: Matrix3x3.Kernel.to2020,
+                conversionOffset: SIMD3<Float>(repeating: 0),
+                planeTextures: [luma, chroma]
+            )
+            let prepared = PreparedYCbCrDecode(
+                decode: decode,
+                size: C7Size(width: 2, height: 2),
+                format: .rgba16Float,
+                owners: [owner]
+            )
+            let io = HarbethIO<MTLTexture>(element: luma, filter: prepared, identifier: "prepared-ycbcr-owner")
+                .configured(for: .stablePreview)
+            let first = io.makeRenderProgram(input: luma)
+            let second = io.makeRenderProgram(input: luma)
+            XCTAssertFalse(first.reusedCachedPlan)
+            XCTAssertFalse(second.reusedCachedPlan)
+        }
+
+        XCTAssertNil(weakOwner)
+    }
+
     func testLRUHitPromotesEntryToMostRecent() throws {
         let plan = try makeRealPlanStub()
         // Insert A, B, C — order should be [A, B, C].

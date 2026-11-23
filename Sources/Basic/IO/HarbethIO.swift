@@ -511,7 +511,8 @@ extension HarbethIO {
             return "\(size.width)x\(size.height)"
         }.joined(separator: ",")
         let sourceFilterFingerprint = filters.chainRecipe.fingerprint
-        let cacheKey = [
+        // 平面解码节点持有当前帧的 CVPixelBuffer 与 CVMetalTexture，计划只能活在本次执行中。
+        let cacheKey: String? = filters.contains { $0 is PreparedYCbCrDecode } ? nil : [
             "filtersPrimitive",
             "generation=\(HarbethContext.shared.executionGeneration)",
             "sizes=\(sourceSizes)",
@@ -523,7 +524,8 @@ extension HarbethIO {
             "source=\(sourceDescriptor?.fingerprint ?? "none")",
             "auxiliary=\(filters.flatMap { $0.otherInputTextures }.map { String(describing: ObjectIdentifier($0)) }.joined(separator: ","))",
         ].joined(separator: "|")
-        let program = executionProgramCache?.value(for: cacheKey) ?? RenderExecutionCompiler.compile(
+        let cachedProgram = cacheKey.flatMap { executionProgramCache?.value(for: $0) }
+        let program = cachedProgram ?? RenderExecutionCompiler.compile(
             filters: filters,
             inputSize: inputSize,
             profile: renderProfile,
@@ -533,7 +535,7 @@ extension HarbethIO {
             planCacheKey: cacheKey,
             sourceFilterFingerprint: PointwiseFusionPlanner.canReuseSourceFingerprint(filters) ? sourceFilterFingerprint : nil
         )
-        executionProgramCache?.store(program, for: cacheKey)
+        if let cacheKey { executionProgramCache?.store(program, for: cacheKey) }
         HarbethContext.shared.performanceMonitor.recordPipelineCacheLookup(
             "renderPlan",
             hit: program.reusedCachedPlan
