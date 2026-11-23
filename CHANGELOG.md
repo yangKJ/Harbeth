@@ -8,6 +8,13 @@ Harbeth 的公开变更按时间倒序记录，格式遵循 [Keep a Changelog](h
 
 > Target: Harbeth 3.0.0. This is a breaking upgrade from 2.x; read the [3.0 migration guide](docs/MIGRATION_3_CN.md) before adopting it.
 
+### 2026-11-23
+
+#### Fixed
+
+- Canny 在模拟器等不支持完整 MPS 路径的设备上使用直接派发并保留完整的 8 邻域滞后连接，修复取景分析等调用中触发的 Metal 断言。
+- 逐帧 HDR 渲染在 GPU 完成后释放输入平面关联的相机缓冲，避免长时间处理双平面视频时采集缓冲耗尽。
+
 ### 2026-11-20
 
 #### Added

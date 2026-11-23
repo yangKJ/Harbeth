@@ -108,10 +108,7 @@ For low-latency asynchronous texture pipelines, keep the established
 `transmitOutputRealTimeCommit` switch as the single public control:
 
 ```swift
-var io = HarbethIO(
-    element: inputTexture,
-    filters: filters
-)
+var io = HarbethIO(element: inputTexture, filters: filters)
 io.transmitOutputRealTimeCommit = true
 let outputTexture = try await io.transmitOutput()
 ```
@@ -156,10 +153,7 @@ renderView.display(previewFrame)
 SwiftUI can use the same Harbeth preview substrate without image readback:
 
 ```swift
-HarbethRenderView(
-    frame: previewFrame,
-    resizingMode: .aspectFit
-)
+HarbethRenderView(frame: previewFrame, resizingMode: .aspectFit)
 ```
 
 `RenderView` and `HarbethRenderView` are render-output hosts. Harbeth retains frame metadata, chooses an available backing strategy, handles visibility pause/resume, and exposes execution reports. The host application still owns media capture, playback, recording, timeline, export, and persistence.
@@ -215,7 +209,7 @@ Use `RenderProfile.interactiveLatency` for low-latency presentation, `stablePrev
 
 The workspace contains three integration workbenches:
 
-- [`Harbeth-iOS-Demo`](Demo/Harbeth-iOS-Demo): UIKit showcase, ImageNode Lab, camera-frame reference wiring, masks, and the complete filter catalog.
+- [`Harbeth-iOS-Demo`](Demo/Harbeth-iOS-Demo): UIKit showcase, ImageNode Lab, camera-frame, masks, and the filter catalog.
 - [`Harbeth-SwiftUI-Demo`](Demo/Harbeth-SwiftUI-Demo): SwiftUI route selection and output-host examples.
 - [`Harbeth-macOS-Demo`](Demo/Harbeth-macOS-Demo): AppKit filter and desktop integration examples.
 

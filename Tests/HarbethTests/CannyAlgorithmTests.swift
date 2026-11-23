@@ -67,6 +67,57 @@ final class CannyAlgorithmTests: XCTestCase {
         for i in stride(from: 0, to: lowBytes.count, by: 4) { XCTAssertEqual(lowBytes[i], refBytes[i]); XCTAssertEqual(lowBytes[i + 3], 255) }
     }
 
+    func testDirectCannyKeepsLongWeakEdgesConnectedToStrongEdges() throws {
+        let connected = try makeTexture(width: 65, height: 117) { x, y in
+            let contrast = UInt8(255 - min(max(y - 16, 0), 42) * 149 / 42)
+            return x < 33 ? [0, 0, 0, 255] : [contrast, contrast, contrast, 255]
+        }
+        let isolated = try makeTexture(width: 65, height: 117) { x, _ in
+            x < 33 ? [0, 0, 0, 255] : [106, 106, 106, 255]
+        }
+        let filter = MPSCanny(lowThreshold: 0.12, highThreshold: 0.32)
+        let connectedOutput = try directOutput(connected, filter: filter)
+        let isolatedOutput = try directOutput(isolated, filter: filter)
+        let farRow = 100 * connected.width * 4
+        XCTAssertTrue((29...36).contains { connectedOutput[farRow + $0 * 4] == 255 })
+        XCTAssertTrue((29...36).allSatisfy { isolatedOutput[farRow + $0 * 4] == 0 })
+        for index in stride(from: 0, to: connectedOutput.count, by: 4) {
+            let edge = connectedOutput[index]
+            XCTAssertEqual(connectedOutput[index + 1], edge)
+            XCTAssertEqual(connectedOutput[index + 2], edge)
+            XCTAssertEqual(connectedOutput[index + 3], 255)
+        }
+    }
+
+    func testSimulatorUsesDirectCannyForImageNode() async throws {
+        #if targetEnvironment(simulator)
+        let source = try makeTexture(width: 65, height: 41) { x, _ in
+            x < 33 ? [0, 0, 0, 255] : [255, 255, 255, 255]
+        }
+        let filter = MPSCanny()
+        XCTAssertEqual(filter.modifier, .metalCommand(label: "MPSCanny"))
+        let frame = try await ImageNode.texture(source)
+            .applying(filters: [C7Canny()])
+            .makeFrameAsync(profile: .readbackQuality)
+        let bytes = try XCTUnwrap(frame.texture.c7.bytes())
+        XCTAssertTrue(stride(from: 0, to: bytes.count, by: 4).contains { bytes[$0] == 255 })
+        #else
+        throw XCTSkip("该用例验证模拟器上的 ImageNode 自动选路。")
+        #endif
+    }
+
+    private func directOutput(_ source: MTLTexture, filter: MPSCanny) throws -> [UInt8] {
+        let destination = try makeTexture(width: source.width, height: source.height) { _, _ in [0, 0, 0, 0] }
+        let commandBuffer = try XCTUnwrap(HarbethContext.shared.commandQueue.makeCommandBuffer())
+        let context = try MetalCommandEncodingContext(commandBuffer: commandBuffer, textures: [destination, source])
+        let output = try filter.encodeMetalCommands(context: context, route: .fallback)
+        XCTAssertTrue(output === destination)
+        commandBuffer.commit()
+        commandBuffer.waitUntilCompleted()
+        XCTAssertEqual(commandBuffer.status, .completed, String(describing: commandBuffer.error))
+        return Array(try XCTUnwrap(output.c7.bytes()))
+    }
+
     private func makeTexture(width: Int, height: Int, pixel: (Int, Int) -> [UInt8]) throws -> MTLTexture {
         try XCTSkipIf(MTLCreateSystemDefaultDevice() == nil, "Metal device is unavailable")
         let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: width, height: height, mipmapped: false)
