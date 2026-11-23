@@ -82,7 +82,7 @@ public struct C7Morphology: C7MetalCommandEncodingProtocol, TemporaryTextureRequ
         let formats: [MTLPixelFormat] = [.rgba8Unorm, .bgra8Unorm, .rgba16Float]
         guard runtime.device === context.device else { throw HarbethError.configurationInvalid("Morphology device changed during encoding.") }
         guard Self.prefersMPS(width: source.width, height: source.height, kernelSize: normalizedKernelSize,
-                              maximumTemporaryBytes: maximumTemporaryBytes), MPSSupportsMTLDevice(context.device),
+                              maximumTemporaryBytes: maximumTemporaryBytes), runtime.supportsMPS,
               formats.contains(source.pixelFormat), source.pixelFormat == destination.pixelFormat,
               source.textureType == .type2D, source.arrayLength == 1, source.sampleCount == 1,
               source.width == destination.width, source.height == destination.height else { return try direct(context) }
@@ -112,7 +112,7 @@ public struct C7Morphology: C7MetalCommandEncodingProtocol, TemporaryTextureRequ
         let w = Int(inputSize.width), h = Int(inputSize.height)
         let limit = min(128 * 1024 * 1024, HarbethContext.shared.texturePool.byteLimit / 3)
         guard Self.prefersMPS(width: w, height: h, kernelSize: normalizedKernelSize, maximumTemporaryBytes: limit),
-              MPSSupportsMTLDevice(HarbethContext.shared.device), !hasKernelOverride(HarbethContext.shared) else { return (0, 0) }
+              HarbethContext.shared.supportsMPS, !hasKernelOverride(HarbethContext.shared) else { return (0, 0) }
         // MPS 的不透明临时分配按一张全尺寸 RGBA32Float 表面保守准入。
         return (w * h * 16, 1)
     }

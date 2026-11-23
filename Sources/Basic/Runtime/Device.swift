@@ -7,12 +7,15 @@
 
 import Foundation
 import MetalKit
+import MetalPerformanceShaders
 
 /// Process-lifetime Metal resources used by HarbethContext.
 final class Device {
     /// Device information to create other objects
     /// MTLDevice creation is expensive, time-consuming, and can be used forever, so you only need to create it once
     let device: MTLDevice
+    let supportsMPS: Bool
+    let supportsIndirectComputeDispatch: Bool
     /// Metal file in your local project
     let defaultLibrary: MTLLibrary?
     /// Metal file in ``Harbeth Framework``
@@ -50,12 +53,25 @@ final class Device {
             fatalError("Could not create Metal Device")
         }
         self.device = device
+        self.supportsMPS = MPSSupportsMTLDevice(device)
+        self.supportsIndirectComputeDispatch = Self.supportsIndirectComputeDispatch(on: device)
         self.defaultLibrary = try? device.makeDefaultLibrary(bundle: Bundle.main)
         self.harbethLibrary = Device.makeFrameworkLibrary(device, for: "Harbeth")
     }
 }
 
 extension Device {
+    static func supportsIndirectComputeDispatch(on device: MTLDevice) -> Bool {
+        #if targetEnvironment(simulator)
+        // 模拟器的间接派发由转换层决定，不能沿用宿主 GPU 的能力。
+        return false
+        #elseif os(macOS) || targetEnvironment(macCatalyst)
+        return true
+        #else
+        return device.supportsFamily(.apple3)
+        #endif
+    }
+
     private static func capabilityMinimumPlatform(_ capability: MetalCapability) -> String {
         switch capability {
         case .heapTexturePool:

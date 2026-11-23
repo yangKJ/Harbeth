@@ -107,6 +107,8 @@ public final class HarbethContext: @unchecked Sendable {
         runtimeDevice.device
     }
 
+    var supportsMPS: Bool { runtimeDevice.supportsMPS }
+
     /// Lazily creates the process-lifetime Core Image context backed by the shared Metal device.
     public var coreImageContext: CIContext {
         coreImageContextLock.lock()

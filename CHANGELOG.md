@@ -10,6 +10,10 @@ Harbeth 的公开变更按时间倒序记录，格式遵循 [Keep a Changelog](h
 
 ### 2026-11-23
 
+#### Changed
+
+- Harbeth 在同一 Metal 设备上复用 MPS 支持结果。Canny 在渲染准备阶段读取内核描述，实际编码时才创建系统内核。
+
 #### Fixed
 
 - Canny 在模拟器等不支持完整 MPS 路径的设备上使用直接派发并保留完整的 8 邻域滞后连接，修复取景分析等调用中触发的 Metal 断言。

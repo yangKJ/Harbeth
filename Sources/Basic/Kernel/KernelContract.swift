@@ -17,6 +17,7 @@ struct FilterKernelContractDescriptor: Sendable, Equatable {
 
 extension C7FilterProtocol {
     var kernelContract: FilterKernelContractDescriptor {
+        let modifier = resolvedModifierDescription
         let usage: KernelResourceUsage
         switch modifier {
         case .compute:

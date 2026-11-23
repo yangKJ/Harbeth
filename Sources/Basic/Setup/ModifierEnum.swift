@@ -48,6 +48,37 @@ public enum ModifierEnum: Equatable, Hashable {
         }
     }
 
+    var name: String { FilterModifierDescription(self).name }
+    var recipeName: String { FilterModifierDescription(self).recipeName }
+}
+
+protocol FilterModifierDescribing {
+    var modifierDescription: FilterModifierDescription { get }
+}
+
+/// 规划和分派只需要内核身份，实际 MPS 内核由滤镜在编码时创建。
+enum FilterModifierDescription {
+    case compute(kernel: String)
+    case render(vertex: String, fragment: String)
+    case blit
+    case mps(name: String)
+    case metalCommand(label: String)
+
+    init(_ modifier: ModifierEnum) {
+        switch modifier {
+        case .compute(let kernel):
+            self = .compute(kernel: kernel)
+        case .render(let vertex, let fragment):
+            self = .render(vertex: vertex, fragment: fragment)
+        case .blit:
+            self = .blit
+        case .mps(let kernel):
+            self = .mps(name: kernel.label ?? String(describing: Swift.type(of: kernel)))
+        case .metalCommand(let label):
+            self = .metalCommand(label: label)
+        }
+    }
+
     var name: String {
         switch self {
         case .compute(let kernel):
@@ -56,8 +87,8 @@ public enum ModifierEnum: Equatable, Hashable {
             return vertex + "_" + fragment
         case .blit:
             return "blit_"
-        case .mps(let performance):
-            return performance.label ?? String(describing: type(of: performance))
+        case .mps(let name):
+            return name
         case .metalCommand(let function):
             return function
         }
@@ -76,5 +107,14 @@ public enum ModifierEnum: Equatable, Hashable {
         case .metalCommand(let function):
             return "metalCommand:\(function)"
         }
+    }
+}
+
+extension C7FilterProtocol {
+    var resolvedModifierDescription: FilterModifierDescription {
+        if let filter = self as? FilterModifierDescribing {
+            return filter.modifierDescription
+        }
+        return FilterModifierDescription(modifier)
     }
 }

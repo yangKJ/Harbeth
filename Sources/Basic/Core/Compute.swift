@@ -257,7 +257,7 @@ struct Compute {
         texture: MTLTexture,
         filter: C7FilterProtocol
     ) -> MTLSize {
-        if case .compute(kernel: "C7Deband") = filter.modifier,
+        if case .compute(kernel: "C7Deband") = filter.resolvedModifierDescription,
            texture.width >= 512, texture.height >= 512 {
             let width = max(pipelineState.threadExecutionWidth, 1)
             let height = min(8, pipelineState.maxTotalThreadsPerThreadgroup / width)
@@ -270,7 +270,7 @@ struct Compute {
     
     // 内置 kernel 的共享执行 ABI 按函数名绑定，包装滤镜不会丢失目标格式信息。
     private static func halfOutputBindingIndex(for filter: C7FilterProtocol) -> Int? {
-        guard case .compute(let name) = filter.modifier else { return nil }
+        guard case .compute(let name) = filter.resolvedModifierDescription else { return nil }
         switch name {
         case "C7Brightness", "C7Contrast", "C7Saturation", "C7Exposure", "C7Gamma", "C7Opacity",
              "C7Warmth", "C7Posterize", "C7Vibrance": return 1
@@ -328,7 +328,7 @@ struct Compute {
         parameterBindings: [KernelParameterBinding],
         cellSize: Int
     ) throws -> MTLTexture {
-        if case .compute(let kernel) = filter.modifier {
+        if case .compute(let kernel) = filter.resolvedModifierDescription {
             computeEncoder.label = kernel + " encoder"
         }
         computeEncoder.setComputePipelineState(pipelineState)
@@ -370,7 +370,7 @@ struct Compute {
             parameterBindings.isEmpty ? factors.indices.contains(index)
                 : parameterBindings.contains { $0.stage == .compute && $0.index == index }
         }
-        if case .compute(let name) = filter.modifier,
+        if case .compute(let name) = filter.resolvedModifierDescription,
            (name == "C7FusedPointOperations" || name == "C7FusedPointOperationsSpecialized"), !occupies(2) {
             var storage: Float = [.r16Float, .rg16Float, .rgba16Float].contains(destTexture.pixelFormat) ? 1
                 : [.rgba8Unorm, .bgra8Unorm].contains(destTexture.pixelFormat) ? 2 : 0

@@ -162,7 +162,7 @@ enum FilterPipelineExecutor {
         let inputSize = C7Size(width: source.width, height: source.height)
         let outputSize = filter.resize(input: inputSize)
         let usage: MTLTextureUsage
-        switch filter.modifier {
+        switch filter.resolvedModifierDescription {
         case .render:
             usage = filter.destinationTextureContract.usage.union(.renderTarget)
         case .compute, .blit, .mps, .metalCommand:

@@ -166,7 +166,7 @@ extension C7FilterProtocol {
     func apply(form texture: MTLTexture, to destTexture: MTLTexture, for buffer: MTLCommandBuffer, complete: C7TextureResultBlock?) throws -> MTLTexture {
         try (self as? GeometryParameterValidating)?.validateGeometryParameters(inputSize: C7Size(texture: texture))
         let outputTexture: MTLTexture
-        switch self.modifier {
+        switch resolvedModifierDescription {
         case .compute(let kernel):
             let textures = [destTexture, texture] + self.otherInputTextures
             // 计算管线的回调路径保留异步编译与错误交付，其他编码路径共用分派。

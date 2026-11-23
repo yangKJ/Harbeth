@@ -22,6 +22,36 @@ final class CannyAlgorithmTests: XCTestCase {
         XCTAssertEqual(canny.lowThreshold, 0.12, accuracy: 0.0001)
     }
 
+    func testCannyModifierDescriptionMatchesThePublicModifier() {
+        let canny = MPSCanny()
+        let legacy = FilterModifierDescription(canny.modifier)
+        let resolved = canny.resolvedModifierDescription
+
+        XCTAssertEqual(resolved.name, legacy.name)
+        XCTAssertEqual(resolved.recipeName, legacy.recipeName)
+        XCTAssertEqual(canny.kernelDescriptor().functionIdentity.primaryName, legacy.name)
+        XCTAssertEqual(HarbethContext.shared.supportsMPS, MPSSupportsMTLDevice(HarbethContext.shared.device))
+    }
+
+    func testRenderPreparationAndDispatchUseCannyModifierDescription() async throws {
+        let source = try makeTexture(width: 65, height: 41) { x, _ in
+            x < 33 ? [0, 0, 0, 255] : [255, 255, 255, 255]
+        }
+        let canny = MPSCanny()
+        let probe = CannyModifierProbe(base: canny)
+        let expected: MTLTexture = try HarbethIO(element: source, filter: canny).output()
+        let direct: MTLTexture = try HarbethIO(element: source, filter: probe).output()
+        let frame = try await ImageNode.texture(source)
+            .applying(filters: [probe])
+            .makeFrameAsync(profile: .readbackQuality)
+        let pipeline: MTLTexture = try HarbethIO(element: source, filter: CannyProbePipeline(stage: probe)).output()
+        let expectedBytes = try XCTUnwrap(expected.c7.bytes())
+
+        XCTAssertEqual(try XCTUnwrap(direct.c7.bytes()), expectedBytes)
+        XCTAssertEqual(try XCTUnwrap(frame.texture.c7.bytes()), expectedBytes)
+        XCTAssertEqual(try XCTUnwrap(pipeline.c7.bytes()), expectedBytes)
+    }
+
     func testNativeCannyUsesMPSReferencePipeline() {
         let canny = C7Canny(threshold1: 0.1, threshold2: 0.5)
         XCTAssertEqual(canny.pipelineFilters.count, 2)
@@ -127,5 +157,41 @@ final class CannyAlgorithmTests: XCTestCase {
         for y in 0..<height { for x in 0..<width { bytes.append(contentsOf: pixel(x, y)) } }
         TextureLoader.replaceTexture(texture, region: MTLRegionMake2D(0, 0, width, height), bytes: bytes, packedBytesPerRow: width * 4)
         return texture
+    }
+}
+
+private struct CannyModifierProbe: MPSKernelProtocol, C7MetalCommandEncodingProtocol, FilterModifierDescribing {
+    let base: MPSCanny
+
+    var modifier: ModifierEnum {
+        XCTFail("渲染准备和分派不应读取携带 MPS 内核的公开 modifier。")
+        return base.modifier
+    }
+
+    var modifierDescription: FilterModifierDescription { base.modifierDescription }
+    var factors: [Float] { base.factors }
+    var destinationTextureContract: FilterDestinationTextureContract { base.destinationTextureContract }
+    var samplingFootprint: SamplingFootprint { base.samplingFootprint }
+
+    func encode(commandBuffer: MTLCommandBuffer, textures: [MTLTexture]) throws -> MTLTexture {
+        try base.encode(commandBuffer: commandBuffer, textures: textures)
+    }
+
+    func metalCommandExecutionRoute(in environment: MetalCommandEnvironment) -> MetalCommandExecutionRoute {
+        base.metalCommandExecutionRoute(in: environment)
+    }
+
+    func encodeMetalCommands(context: MetalCommandEncodingContext, route: MetalCommandExecutionRoute) throws -> MTLTexture {
+        try base.encodeMetalCommands(context: context, route: route)
+    }
+}
+
+private struct CannyProbePipeline: C7FilterPipelineProtocol {
+    let stage: CannyModifierProbe
+
+    var pipelineFilters: [C7FilterProtocol] { [stage] }
+
+    func makeFinalFilter(otherInputTextures: C7InputTextures?) -> C7FilterProtocol? {
+        C7Canny().makeFinalFilter(otherInputTextures: otherInputTextures)
     }
 }

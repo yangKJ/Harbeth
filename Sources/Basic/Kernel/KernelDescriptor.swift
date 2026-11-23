@@ -563,7 +563,8 @@ extension C7FilterProtocol {
         let resourceUsage: KernelResourceUsage
         let inputTextureCount = 1 + otherInputCount
         let requiresDestinationTexture: Bool
-        switch effectiveFilter.modifier {
+        let modifier = effectiveFilter.resolvedModifierDescription
+        switch modifier {
         case .compute(let kernel):
             functionIdentity = KernelFunctionIdentity(
                 kind: .compute,
@@ -581,8 +582,8 @@ extension C7FilterProtocol {
             functionIdentity = KernelFunctionIdentity(kind: .blit, primaryName: "blit")
             resourceUsage = .generatesTexture
             requiresDestinationTexture = effectiveFilter.destinationTextureContract.aliasingPolicy == .requiredDistinct
-        case .mps(let kernel):
-            functionIdentity = KernelFunctionIdentity(kind: .mps, primaryName: kernel.label ?? String(describing: Swift.type(of: kernel)))
+        case .mps(let name):
+            functionIdentity = KernelFunctionIdentity(kind: .mps, primaryName: name)
             resourceUsage = .externalEncoder
             requiresDestinationTexture = true
         case .metalCommand(let label):
@@ -621,7 +622,7 @@ extension C7FilterProtocol {
         let alphaBehavior = defaultAlphaBehavior
         let outputContract: RenderOutputContract
         let renderPassContract: RenderPassContract?
-        if case .render = effectiveFilter.modifier {
+        if case .render = modifier {
             let fallbackSize = inputSize ?? outputSize ?? C7Size(width: 1, height: 1)
             let renderFilter = effectiveFilter as? RenderProtocol
             let usesCustomVertexLayout = renderFilter?.renderVertexStride != 4
@@ -675,7 +676,7 @@ extension C7FilterProtocol {
         let resourceDescriptor = KernelResourceDescriptor(
             usage: resourceUsage,
             inputTextureCount: inputTextureCount,
-            writesOutputTexture: effectiveFilter.modifier.writesOutputTexture,
+            writesOutputTexture: modifier.writesOutputTexture,
             requiresDestinationTexture: requiresDestinationTexture,
             memoryAccessPattern: String(describing: memoryAccessPattern)
         )
@@ -805,7 +806,7 @@ private extension String {
     }
 }
 
-private extension ModifierEnum {
+private extension FilterModifierDescription {
     var writesOutputTexture: Bool {
         switch self {
         case .blit:

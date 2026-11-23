@@ -1507,7 +1507,7 @@ enum GraphCompiler {
         if filter is C7FilterPipelineProtocol {
             return .combination
         }
-        switch filter.modifier {
+        switch filter.resolvedModifierDescription {
         case .compute:
             return .compute
         case .render:
@@ -1550,7 +1550,7 @@ enum GraphCompiler {
 
     private static func nodeName(for filter: C7FilterProtocol) -> String {
         let typeName = String(describing: Swift.type(of: filter))
-        let modifierName = filter.modifier.name
+        let modifierName = filter.resolvedModifierDescription.name
         return modifierName.isEmpty ? typeName : "\(typeName).\(modifierName)"
     }
 

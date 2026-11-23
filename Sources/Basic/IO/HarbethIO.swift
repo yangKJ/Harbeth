@@ -683,7 +683,7 @@ extension HarbethIO {
     }
 
     private func outputTextureUsage(for filter: C7FilterProtocol) -> MTLTextureUsage {
-        switch filter.modifier {
+        switch filter.resolvedModifierDescription {
         case .render:
             return filter.destinationTextureContract.usage.union(.renderTarget)
         case .compute, .blit, .mps, .metalCommand:
@@ -837,7 +837,7 @@ extension HarbethIO {
         let height = input.height
         let pixelFormat = resolvedBufferPixelFormat(sourcePixelFormat: input.pixelFormat)
         let requiresRenderTarget = filters.contains { filter in
-            if case .render = filter.modifier { return true }
+            if case .render = filter.resolvedModifierDescription { return true }
             if filter.destinationTextureContract.usage.contains(.renderTarget) { return true }
             return false
         }

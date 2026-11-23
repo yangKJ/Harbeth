@@ -32,7 +32,7 @@ public struct C7RGBADilation: C7MetalCommandEncodingProtocol, TemporaryTextureRe
               [.rgba8Unorm, .bgra8Unorm, .rgba16Float].contains(source.pixelFormat), source.pixelFormat == destination.pixelFormat,
               source.textureType == .type2D, source.arrayLength == 1, source.sampleCount == 1,
               source.width == destination.width, source.height == destination.height,
-              MPSSupportsMTLDevice(context.device), !hasKernelOverride(runtime) else { return try direct(context) }
+              runtime.supportsMPS, !hasKernelOverride(runtime) else { return try direct(context) }
         let bytes = source.width * source.height * 16, budget = runtime.morphologyScratchBudget
         guard budget.reserve(bytes, limit: maximumTemporaryBytes) else { return try direct(context) }
         let identity = runtime.makeDerivedResourceIdentity(domain: .mask, namespace: "harbeth.rgba-dilation.area-max",
@@ -54,7 +54,7 @@ public struct C7RGBADilation: C7MetalCommandEncodingProtocol, TemporaryTextureRe
         let limit = min(128 * 1024 * 1024, runtime.texturePool.byteLimit / 3)
         let radius = min(pixelRadius.magnitude, UInt(max((vertical ? h : w) - 1, 0)))
         guard Self.prefersMPS(width: w, height: h, radius: radius, maximumTemporaryBytes: limit),
-              MPSSupportsMTLDevice(runtime.device), !hasKernelOverride(runtime) else { return (0,0) }
+              runtime.supportsMPS, !hasKernelOverride(runtime) else { return (0,0) }
         return (w * h * 16, 1)
     }
     private func direct(_ context: MetalCommandEncodingContext) throws -> MTLTexture {

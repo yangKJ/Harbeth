@@ -60,27 +60,28 @@ public struct MPSCanny: MPSKernelProtocol, C7MetalCommandEncodingProtocol {
     }
 
     public var modifier: ModifierEnum {
-        let device = HarbethContext.shared.device
-        if Self.supportsFullMPSCanny(on: device) {
-            return .mps(performance: makeCanny(device: device))
+        let runtime = HarbethContext.shared.runtimeDevice
+        if Self.supportsFullMPSCanny(in: runtime) {
+            return .mps(performance: makeCanny(device: runtime.device))
         }
         return .metalCommand(label: "MPSCanny")
     }
 
-    static func supportsFullMPSCanny(on device: MTLDevice) -> Bool {
-        #if targetEnvironment(simulator)
-        // 模拟器的间接调度受其转换层限制，不能沿用宿主 GPU 的能力。
-        return false
-        #elseif os(macOS) || targetEnvironment(macCatalyst)
-        return MPSSupportsMTLDevice(device)
-        #else
-        return device.supportsFamily(.apple3) && MPSSupportsMTLDevice(device)
-        #endif
+    private static func supportsFullMPSCanny(in runtime: Device) -> Bool {
+        runtime.supportsIndirectComputeDispatch && runtime.supportsMPS
+    }
+
+    private static func supportsFullMPSCanny(on device: MTLDevice) -> Bool {
+        let runtime = HarbethContext.shared.runtimeDevice
+        if device === runtime.device {
+            return supportsFullMPSCanny(in: runtime)
+        }
+        return Device.supportsIndirectComputeDispatch(on: device) && MPSSupportsMTLDevice(device)
     }
 
     public func encode(commandBuffer: MTLCommandBuffer, textures: [MTLTexture]) throws -> MTLTexture {
         let context = try MetalCommandEncodingContext(commandBuffer: commandBuffer, textures: textures)
-        return try encodeMetalCommands(context: context, route: metalCommandExecutionRoute(in: context.environment))
+        return try encode(context, useMPS: Self.supportsFullMPSCanny(in: HarbethContext.shared.runtimeDevice))
     }
 
     public func metalCommandExecutionRoute(in environment: MetalCommandEnvironment) -> MetalCommandExecutionRoute {
@@ -88,6 +89,11 @@ public struct MPSCanny: MPSKernelProtocol, C7MetalCommandEncodingProtocol {
     }
 
     public func encodeMetalCommands(context: MetalCommandEncodingContext, route: MetalCommandExecutionRoute) throws -> MTLTexture {
+        let useMPS = route == .preferred && Self.supportsFullMPSCanny(in: HarbethContext.shared.runtimeDevice)
+        return try encode(context, useMPS: useMPS)
+    }
+
+    private func encode(_ context: MetalCommandEncodingContext, useMPS: Bool) throws -> MTLTexture {
         let source = context.sourceTexture
         let destination = context.destinationTexture
         guard source !== destination else {
@@ -96,7 +102,7 @@ public struct MPSCanny: MPSKernelProtocol, C7MetalCommandEncodingProtocol {
         guard source.width == destination.width, source.height == destination.height else {
             throw HarbethError.textureSizeMismatch
         }
-        if route == .preferred, Self.supportsFullMPSCanny(on: context.device) {
+        if useMPS {
             makeCanny(device: context.device).encode(
                 commandBuffer: context.commandBuffer,
                 sourceTexture: source,
@@ -126,5 +132,14 @@ public struct MPSCanny: MPSKernelProtocol, C7MetalCommandEncodingProtocol {
         self.linearToGrayScaleTransform = [
             linearToGrayScaleTransform.x, linearToGrayScaleTransform.y, linearToGrayScaleTransform.z
         ].allSatisfy(\.isFinite) ? linearToGrayScaleTransform : SIMD3(0.299, 0.587, 0.114)
+    }
+}
+
+extension MPSCanny: FilterModifierDescribing {
+    var modifierDescription: FilterModifierDescription {
+        if Self.supportsFullMPSCanny(in: HarbethContext.shared.runtimeDevice) {
+            return .mps(name: String(describing: MPSImageCanny.self))
+        }
+        return .metalCommand(label: "MPSCanny")
     }
 }

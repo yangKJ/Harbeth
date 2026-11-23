@@ -196,7 +196,7 @@ extension C7FilterProtocol {
         let bindings = kernelParameterBindings
         return FilterRecipeDescriptor(
             stableTypeID: stableTypeID,
-            modifier: modifier.recipeName,
+            modifier: resolvedModifierDescription.recipeName,
             parameterValues: bindings.isEmpty ? factors.map { "floatBits:\($0.bitPattern)" } : bindings.map(\.fingerprint),
             resourceIdentity: kernelResourceIdentity,
             otherInputTextureCount: otherInputTextures.count,

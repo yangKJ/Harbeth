@@ -683,7 +683,7 @@ extension HarbethIO where Dest == MTLTexture {
         let height = input.height
         let pixelFormat = resolvedBufferPixelFormat(sourcePixelFormat: input.pixelFormat)
         let requiresRenderTarget = filters.contains { filter in
-            if case .render = filter.modifier { return true }
+            if case .render = filter.resolvedModifierDescription { return true }
             return false
         }
         if requiresRenderTarget == false {
