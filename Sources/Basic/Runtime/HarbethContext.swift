@@ -231,6 +231,12 @@ public final class HarbethContext: @unchecked Sendable {
         runtimeDevice.registerExternalLibraryProvider(provider)
     }
 
+    /// 固定随包提供的库可以随当前设备复用。清理 Context 缓存后，下一次访问会重新加载。
+    @discardableResult
+    public func registerExternalLibraryProvider(_ provider: ExternalMTLLibraryProvider, reuseLibrary: Bool) -> Bool {
+        runtimeDevice.registerExternalLibraryProvider(provider, reuseLibrary: reuseLibrary)
+    }
+
     public func externalLibraryRegistrySnapshot() -> [ExternalLibraryProviderSnapshot] {
         runtimeDevice.externalLibraryRegistrySnapshot()
     }

@@ -13,6 +13,7 @@ Harbeth 的公开变更按时间倒序记录，格式遵循 [Keep a Changelog](h
 #### Changed
 
 - Harbeth 在同一 Metal 设备上复用 MPS 支持结果。Canny 在渲染准备阶段读取内核描述，实际编码时才创建系统内核。
+- 共用作用域和加权直方图的 SIMD 设备能力结果。固定 Metal library provider 可选择在同一上下文复用其库，清理缓存后按需重新加载。
 
 #### Fixed
 

@@ -37,6 +37,52 @@ final class DeviceLibraryTests: XCTestCase {
         XCTAssertTrue(context.externalLibraryProviderIdentifiers.contains(provider.providerIdentifier))
     }
 
+    func testOptInExternalLibraryReuseCachesProviderLibraryAcrossFunctionLookups() throws {
+        let context = HarbethContext.shared
+        let library = try context.device.makeLibrary(source: Self.twoFunctionLibrarySource, options: nil)
+        let provider = CountingExternalLibraryProvider(library: library)
+        XCTAssertTrue(context.registerExternalLibraryProvider(provider, reuseLibrary: true))
+
+        let first = Self.libraryIdentity("testsOptInFirst", provider: provider)
+        let second = Self.libraryIdentity("testsOptInSecond", provider: provider)
+
+        DispatchQueue.concurrentPerform(iterations: 8) { _ in
+            do {
+                _ = try context.runtimeDevice.readMTLFunction(first)
+            } catch {
+                XCTFail(String(describing: error))
+            }
+        }
+        XCTAssertEqual(try context.runtimeDevice.readMTLFunction(second).name, "testsOptInSecond")
+        XCTAssertEqual(provider.provideCount, 1)
+
+        context.resetCaches()
+        XCTAssertEqual(try context.runtimeDevice.readMTLFunction(first).name, "testsOptInFirst")
+        XCTAssertEqual(provider.provideCount, 2)
+    }
+
+    func testOptInProviderRetriesAfterNilAndLegacyProviderKeepsLoading() throws {
+        let context = HarbethContext.shared
+        let library = try context.device.makeLibrary(source: Self.twoFunctionLibrarySource, options: nil)
+        let retrying = CountingExternalLibraryProvider(library: library, failuresRemaining: 1)
+        XCTAssertTrue(context.registerExternalLibraryProvider(retrying, reuseLibrary: true))
+
+        XCTAssertThrowsError(try context.runtimeDevice.readMTLFunction(Self.libraryIdentity("testsOptInFirst", provider: retrying)))
+        _ = try context.runtimeDevice.readMTLFunction(Self.libraryIdentity("testsOptInFirst", provider: retrying))
+        _ = try context.runtimeDevice.readMTLFunction(Self.libraryIdentity("testsOptInSecond", provider: retrying))
+        XCTAssertEqual(retrying.provideCount, 2)
+
+        let legacy = CountingExternalLibraryProvider(library: library)
+        XCTAssertTrue(context.registerExternalLibraryProvider(legacy))
+        _ = try context.runtimeDevice.readMTLFunction(Self.libraryIdentity("testsOptInFirst", provider: legacy))
+        _ = try context.runtimeDevice.readMTLFunction(Self.libraryIdentity("testsOptInSecond", provider: legacy))
+        XCTAssertEqual(legacy.provideCount, 2)
+    }
+
+    private static func libraryIdentity(_ name: String, provider: CountingExternalLibraryProvider) -> KernelFunctionIdentity {
+        KernelFunctionIdentity(kind: .compute, primaryName: name, librarySource: .externalProvider(provider.providerIdentifier))
+    }
+
     func testReadFrameworkBundleFallsBackToHarbethHostBundle() {
         let bundle = R.readFrameworkBundle(with: "Harbeth")
         XCTAssertNotNil(bundle)
@@ -171,6 +217,17 @@ final class DeviceLibraryTests: XCTestCase {
         XCTAssertTrue(report.minimumPlatform.contains("tvOS 13"))
         XCTAssertFalse(report.reason.isEmpty)
     }
+
+    private static let twoFunctionLibrarySource = """
+    #include <metal_stdlib>
+    using namespace metal;
+    kernel void testsOptInFirst(texture2d<half, access::write> dst [[texture(0)]], uint2 p [[thread_position_in_grid]]) {
+        if (p.x < dst.get_width() && p.y < dst.get_height()) { dst.write(half4(1.0h), p); }
+    }
+    kernel void testsOptInSecond(texture2d<half, access::write> dst [[texture(0)]], uint2 p [[thread_position_in_grid]]) {
+        if (p.x < dst.get_width() && p.y < dst.get_height()) { dst.write(half4(0.5h), p); }
+    }
+    """
 }
 
 private final class MockExternalLibraryProvider: ExternalMTLLibraryProvider {
@@ -179,6 +236,32 @@ private final class MockExternalLibraryProvider: ExternalMTLLibraryProvider {
     init(identifier: String) { self.providerIdentifier = identifier }
 
     func provideLibrary(for device: MTLDevice) -> MTLLibrary? { nil }
+}
+
+private final class CountingExternalLibraryProvider: ExternalMTLLibraryProvider {
+    let providerIdentifier = "tests.library-reuse.\(UUID().uuidString)"
+    private let library: MTLLibrary
+    private let lock = NSLock()
+    private var count = 0
+    private var failuresRemaining: Int
+
+    var provideCount: Int { lock.withLock { count } }
+
+    init(library: MTLLibrary, failuresRemaining: Int = 0) {
+        self.library = library
+        self.failuresRemaining = failuresRemaining
+    }
+
+    func provideLibrary(for device: MTLDevice) -> MTLLibrary? {
+        lock.withLock {
+            count += 1
+            if failuresRemaining > 0 {
+                failuresRemaining -= 1
+                return nil
+            }
+            return library.device === device ? library : nil
+        }
+    }
 }
 
 private struct MissingComputeFunctionFilter: C7FilterProtocol {

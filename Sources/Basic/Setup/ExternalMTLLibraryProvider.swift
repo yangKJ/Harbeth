@@ -50,12 +50,74 @@ final class ExternalLibraryProviderRegistry: @unchecked Sendable {
         defer { lock.unlock() }
         return providers
     }
+
+    func resetCachedLibraries() {
+        for case let provider as ReusableMetalLibraryProvider in snapshot() {
+            provider.reset()
+        }
+    }
+}
+
+private final class ReusableMetalLibraryProvider: ExternalMTLLibraryProvider {
+    private let provider: ExternalMTLLibraryProvider
+    private let device: MTLDevice
+    private let condition = NSCondition()
+    private var loadingThread: Thread?
+    private var cachedLibrary: MTLLibrary?
+    private var generation: UInt64 = 0
+
+    var providerIdentifier: String { provider.providerIdentifier }
+
+    init(provider: ExternalMTLLibraryProvider, device: MTLDevice) {
+        self.provider = provider
+        self.device = device
+    }
+
+    func provideLibrary(for device: MTLDevice) -> MTLLibrary? {
+        guard device === self.device else { return provider.provideLibrary(for: device) }
+
+        let thread = Thread.current
+        condition.lock()
+        while let loadingThread {
+            // 同步回入解析时跳过当前 provider，避免等待自己的加载。
+            guard loadingThread !== thread else {
+                condition.unlock()
+                return nil
+            }
+            condition.wait()
+        }
+        if let cachedLibrary {
+            condition.unlock()
+            return cachedLibrary
+        }
+        let loadingGeneration = generation
+        loadingThread = thread
+        condition.unlock()
+
+        let library = provider.provideLibrary(for: device).flatMap { $0.device === device ? $0 : nil }
+        condition.lock()
+        if generation == loadingGeneration {
+            cachedLibrary = library
+        }
+        loadingThread = nil
+        condition.broadcast()
+        condition.unlock()
+        return library
+    }
+
+    func reset() {
+        condition.lock()
+        generation &+= 1
+        cachedLibrary = nil
+        condition.unlock()
+    }
 }
 
 extension Device {
     @discardableResult
-    func registerExternalLibraryProvider(_ provider: ExternalMTLLibraryProvider) -> Bool {
-        externalLibraryRegistry.register(provider)
+    func registerExternalLibraryProvider(_ provider: ExternalMTLLibraryProvider, reuseLibrary: Bool = false) -> Bool {
+        let registeredProvider = reuseLibrary ? ReusableMetalLibraryProvider(provider: provider, device: device) : provider
+        return externalLibraryRegistry.register(registeredProvider)
     }
 
     func externalLibraryProviderIdentifiers() -> [String] {

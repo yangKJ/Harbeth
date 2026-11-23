@@ -167,11 +167,7 @@ enum GPUTextureAnalysis {
         p[25] = Float(bins)
         guard let result = texture.device.makeBuffer(length: (bins + 2) * 4, options: .storageModeShared) else { throw HarbethError.commandBuffer }
         memset(result.contents(), 0, result.length)
-        #if targetEnvironment(simulator)
-        let simd = false
-        #else
-        let simd = bins >= 32 && (texture.device.supportsFamily(.apple7) || texture.device.supportsFamily(.mac2))
-        #endif
+        let simd = bins >= 32 && Device.supportsSIMDHistogram(on: texture.device)
         let kernel = simd ? "AnalysisScopedHistogramSIMD" : "AnalysisScopedHistogram"
         try encode(
             kernel, command: command, texture: texture,

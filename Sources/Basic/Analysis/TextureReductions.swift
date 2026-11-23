@@ -57,12 +57,9 @@ public extension MTLTextureCompatible_ {
               let command = HarbethContext.shared.makeCommandBuffer() else { throw HarbethError.commandBuffer }
         defer { HarbethContext.shared.recycleCommandBuffer(command) }
         memset(result.contents(), 0, resultBytes)
-        #if targetEnvironment(simulator)
-        let kernel = "WeightedColorHistogramBlocks"
-        #else
-        let supportsSIMD = texture.device.supportsFamily(.apple7) || texture.device.supportsFamily(.mac2)
-        let kernel = supportsSIMD ? "WeightedColorHistogramSIMDBlocks" : "WeightedColorHistogramBlocks"
-        #endif
+        let kernel = Device.supportsSIMDHistogram(on: texture.device)
+            ? "WeightedColorHistogramSIMDBlocks"
+            : "WeightedColorHistogramBlocks"
         let blockPipeline = try Compute.makeComputePipelineState(with: kernel)
         let finalPipeline = try Compute.makeComputePipelineState(with: "WeightedColorHistogramFinalize")
         let finalThreads = min(256, finalPipeline.maxTotalThreadsPerThreadgroup)

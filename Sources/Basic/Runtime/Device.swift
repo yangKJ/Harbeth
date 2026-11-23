@@ -16,6 +16,7 @@ final class Device {
     let device: MTLDevice
     let supportsMPS: Bool
     let supportsIndirectComputeDispatch: Bool
+    let supportsSIMDHistogram: Bool
     /// Metal file in your local project
     let defaultLibrary: MTLLibrary?
     /// Metal file in ``Harbeth Framework``
@@ -55,6 +56,7 @@ final class Device {
         self.device = device
         self.supportsMPS = MPSSupportsMTLDevice(device)
         self.supportsIndirectComputeDispatch = Self.supportsIndirectComputeDispatch(on: device)
+        self.supportsSIMDHistogram = Self.querySIMDHistogramSupport(on: device)
         self.defaultLibrary = try? device.makeDefaultLibrary(bundle: Bundle.main)
         self.harbethLibrary = Device.makeFrameworkLibrary(device, for: "Harbeth")
     }
@@ -69,6 +71,19 @@ extension Device {
         return true
         #else
         return device.supportsFamily(.apple3)
+        #endif
+    }
+
+    static func supportsSIMDHistogram(on device: MTLDevice) -> Bool {
+        let runtime = HarbethContext.shared.runtimeDevice
+        return runtime.device === device ? runtime.supportsSIMDHistogram : querySIMDHistogramSupport(on: device)
+    }
+
+    private static func querySIMDHistogramSupport(on device: MTLDevice) -> Bool {
+        #if targetEnvironment(simulator)
+        return false
+        #else
+        return device.supportsFamily(.apple7) || device.supportsFamily(.mac2)
         #endif
     }
 
@@ -670,6 +685,7 @@ extension Device {
     }
 
     func resetLibraryCaches() {
+        externalLibraryRegistry.resetCachedLibraries()
         fallbackLibraryLock.lock()
         fallbackLibraries.removeAll()
         fallbackMisses.removeAll()
