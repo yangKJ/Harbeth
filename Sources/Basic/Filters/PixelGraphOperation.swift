@@ -42,7 +42,9 @@ public struct PixelGraphOperation: C7FilterProtocol {
         }
         return texture
     }
-    public var modifier: ModifierEnum { .compute(kernel: "PixelGraphOperation") }
+    public var modifier: ModifierEnum {
+        .compute(kernel: background.pixelFormat == .rgba32Float ? "PixelGraphOperationFloat32" : "PixelGraphOperation")
+    }
     public var otherInputTextures: C7InputTextures { [background, mask] }
     public var memoryAccessPattern: MemoryAccessPattern { .multiTexture }
     public var kernelParameterBindings: [KernelParameterBinding] {
@@ -66,25 +68,31 @@ public struct ImageRegionTransform: C7FilterProtocol, GeometryParameterValidatin
     public let edgeClamped: Bool
     public let outputSize: CGSize?
     public let interpolation: Interpolation
+    public let usesFloat32: Bool
 
     public init(sourceRegion: CGRect,
                 outputRegion: CGRect,
                 inverse: simd_float3x3,
                 edgeClamped: Bool = false,
                 outputSize: CGSize? = nil,
-                interpolation: Interpolation = .linear) {
+                interpolation: Interpolation = .linear,
+                usesFloat32: Bool = false) {
         self.sourceRegion = sourceRegion
         self.outputRegion = outputRegion
         self.inverse = inverse
         self.edgeClamped = edgeClamped
         self.outputSize = outputSize
         self.interpolation = interpolation
+        self.usesFloat32 = usesFloat32
     }
     func validateGeometryParameters() throws {
         let values = [
             sourceRegion.minX, sourceRegion.minY, sourceRegion.width, sourceRegion.height,
             outputRegion.minX, outputRegion.minY, outputRegion.width, outputRegion.height
         ]
+        guard !usesFloat32 || interpolation == .linear else {
+            throw HarbethError.configurationInvalid("Float32 区域变换当前需要线性插值。")
+        }
         guard values.allSatisfy({ $0.isFinite && abs($0) < 1e7 }),
               sourceRegion.width > 0, sourceRegion.height > 0, outputRegion.width > 0, outputRegion.height > 0,
               (0..<3).allSatisfy({ inverse[$0].x.isFinite && inverse[$0].y.isFinite && inverse[$0].z.isFinite }) else {
@@ -103,7 +111,8 @@ public struct ImageRegionTransform: C7FilterProtocol, GeometryParameterValidatin
         return C7Size(width: Int(outputSize.width), height: Int(outputSize.height))
     }
     public var modifier: ModifierEnum {
-        .compute(kernel: interpolation == .lanczos ? "ImageRegionLanczosTransform" : "ImageRegionTransform")
+        if interpolation == .lanczos { return .compute(kernel: "ImageRegionLanczosTransform") }
+        return .compute(kernel: usesFloat32 ? "ImageRegionTransformFloat32" : "ImageRegionTransform")
     }
     public var kernelParameterBindings: [KernelParameterBinding] {
         let rows = (0..<3).map { SIMD4<Float>(inverse[0][$0], inverse[1][$0], inverse[2][$0], 0) }

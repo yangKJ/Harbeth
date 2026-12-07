@@ -92,7 +92,8 @@ kernel void InnerGradientMask(texture2d<half, access::write> outputTexture [[tex
     outputTexture.write(half4(half3(coverage), 1.0h), grid);
 }
 
-static inline half readInnerMaskComponent(half4 value, float component) {
+template<typename T>
+static inline T readInnerMaskComponent(vec<T, 4> value, float component) {
     if (component < 0.5) {
         return value.a;
     } else if (component < 1.5) {
@@ -102,7 +103,7 @@ static inline half readInnerMaskComponent(half4 value, float component) {
     } else if (component < 3.5) {
         return value.b;
     }
-    return half(dot(float3(value.rgb), float3(0.2126, 0.7152, 0.0722)));
+    return T(dot(float3(value.rgb), float3(0.2126, 0.7152, 0.0722)));
 }
 
 // 分量模式在直通颜色上保留亮度与饱和度，不能用逐通道混合代替。
@@ -122,31 +123,35 @@ static inline float3 layerSetSaturation(float3 c, float s) {
     const float x = max(c.r, max(c.g, c.b));
     return x > n ? (c - n) * s / (x - n) : float3(0.0);
 }
-static inline half3 layerColorBurn(half3 b, half3 s) {
-    const half3 divided = half3(1.0) - min(half3(1.0), (half3(1.0) - b) / max(s, half3(0.0001)));
-    return select(select(divided, half3(0.0), s <= half3(0.0)), half3(1.0), b >= half3(1.0));
+template<typename T>
+static inline vec<T, 3> layerColorBurn(vec<T, 3> b, vec<T, 3> s) {
+    const vec<T, 3> divided = vec<T, 3>(1.0) - min(vec<T, 3>(1.0), (vec<T, 3>(1.0) - b) / max(s, vec<T, 3>(0.0001)));
+    return select(select(divided, vec<T, 3>(0.0), s <= vec<T, 3>(0.0)), vec<T, 3>(1.0), b >= vec<T, 3>(1.0));
 }
-static inline half3 layerColorDodge(half3 b, half3 s) {
-    const half3 divided = min(half3(1.0), b / max(half3(1.0) - s, half3(0.0001)));
-    return select(select(divided, half3(1.0), s >= half3(1.0)), half3(0.0), b <= half3(0.0));
+template<typename T>
+static inline vec<T, 3> layerColorDodge(vec<T, 3> b, vec<T, 3> s) {
+    const vec<T, 3> divided = min(vec<T, 3>(1.0), b / max(vec<T, 3>(1.0) - s, vec<T, 3>(0.0001)));
+    return select(select(divided, vec<T, 3>(1.0), s >= vec<T, 3>(1.0)), vec<T, 3>(0.0), b <= vec<T, 3>(0.0));
 }
-static inline half3 layerVividLight(half3 b, half3 s) {
-    return select(layerColorDodge(b, half3(2.0) * s - half3(1.0)), layerColorBurn(b, half3(2.0) * s), s < half3(0.5));
+template<typename T>
+static inline vec<T, 3> layerVividLight(vec<T, 3> b, vec<T, 3> s) {
+    return select(layerColorDodge(b, vec<T, 3>(2.0) * s - vec<T, 3>(1.0)), layerColorBurn(b, vec<T, 3>(2.0) * s), s < vec<T, 3>(0.5));
 }
 
-static inline half3 blendInnerLayer(half3 background, half3 layer, float mode) {
+template<typename T>
+static inline vec<T, 3> blendInnerLayer(vec<T, 3> background, vec<T, 3> layer, float mode) {
     if (mode < 1.5) {
         return layer;
     } else if (mode < 2.5) {
-        return min(background + layer, half3(1.0));
+        return min(background + layer, vec<T, 3>(1.0));
     } else if (mode < 3.5) {
         return background * layer;
     } else if (mode < 4.5) {
-        return half3(1.0) - (half3(1.0) - background) * (half3(1.0) - layer);
+        return vec<T, 3>(1.0) - (vec<T, 3>(1.0) - background) * (vec<T, 3>(1.0) - layer);
     } else if (mode < 5.5) {
-        return select(half3(1.0) - half3(2.0) * (half3(1.0) - background) * (half3(1.0) - layer),
-                      half3(2.0) * background * layer,
-                      background < half3(0.5));
+        return select(vec<T, 3>(1.0) - vec<T, 3>(2.0) * (vec<T, 3>(1.0) - background) * (vec<T, 3>(1.0) - layer),
+                      vec<T, 3>(2.0) * background * layer,
+                      background < vec<T, 3>(0.5));
     } else if (mode < 6.5) {
         return min(background, layer);
     } else if (mode < 7.5) {
@@ -154,53 +159,54 @@ static inline half3 blendInnerLayer(half3 background, half3 layer, float mode) {
     } else if (mode < 8.5) {
         return abs(background - layer);
     } else if (mode < 9.5) {
-        return max(background - layer, half3(0.0));
+        return max(background - layer, vec<T, 3>(0.0));
     } else if (mode < 10.5) {
         return layerColorDodge(background, layer);
     } else if (mode < 11.5) {
         return layerColorBurn(background, layer);
     } else if (mode < 12.5) {
-        const half3 polynomial = ((half3(16.0) * background - half3(12.0)) * background + half3(4.0)) * background;
-        const half3 lifted = select(sqrt(max(background, half3(0.0))), polynomial, background <= half3(0.25));
-        const half3 darkened = background - (half3(1.0) - half3(2.0) * layer) * background * (half3(1.0) - background);
-        const half3 lightened = background + (half3(2.0) * layer - half3(1.0)) * (lifted - background);
-        return select(darkened, lightened, layer > half3(0.5));
+        const vec<T, 3> polynomial = ((vec<T, 3>(16.0) * background - vec<T, 3>(12.0)) * background + vec<T, 3>(4.0)) * background;
+        const vec<T, 3> lifted = select(sqrt(max(background, vec<T, 3>(0.0))), polynomial, background <= vec<T, 3>(0.25));
+        const vec<T, 3> darkened = background - (vec<T, 3>(1.0) - vec<T, 3>(2.0) * layer) * background * (vec<T, 3>(1.0) - background);
+        const vec<T, 3> lightened = background + (vec<T, 3>(2.0) * layer - vec<T, 3>(1.0)) * (lifted - background);
+        return select(darkened, lightened, layer > vec<T, 3>(0.5));
     } else if (mode < 13.5) {
-        return select(half3(1.0) - half3(2.0) * (half3(1.0) - background) * (half3(1.0) - layer),
-                      half3(2.0) * background * layer,
-                      layer < half3(0.5));
+        return select(vec<T, 3>(1.0) - vec<T, 3>(2.0) * (vec<T, 3>(1.0) - background) * (vec<T, 3>(1.0) - layer),
+                      vec<T, 3>(2.0) * background * layer,
+                      layer < vec<T, 3>(0.5));
     } else if (mode < 14.5) {
-        return background + layer - half3(2.0) * background * layer;
+        return background + layer - vec<T, 3>(2.0) * background * layer;
     }
-    if (mode < 15.5) return max(background + layer - half3(1.0), half3(0.0));
-    if (mode < 16.5) return select(min(half3(1.0), background / max(layer, half3(0.0001))), half3(1.0), layer <= half3(0.0));
+    if (mode < 15.5) return max(background + layer - vec<T, 3>(1.0), vec<T, 3>(0.0));
+    if (mode < 16.5) return select(min(vec<T, 3>(1.0), background / max(layer, vec<T, 3>(0.0001))), vec<T, 3>(1.0), layer <= vec<T, 3>(0.0));
     if (mode < 17.5) return layerVividLight(background, layer);
-    if (mode < 18.5) return clamp(background + half3(2.0) * layer - half3(1.0), half3(0.0), half3(1.0));
-    if (mode < 19.5) return select(max(background, half3(2.0) * layer - half3(1.0)), min(background, half3(2.0) * layer), layer < half3(0.5));
-    if (mode < 20.5) return step(half3(0.5), layerVividLight(background, layer));
-    if (mode < 21.5) return half3(layerSetLuminosity(layerSetSaturation(float3(layer), layerSaturation(float3(background))), layerLuminosity(float3(background))));
-    if (mode < 22.5) return half3(layerSetLuminosity(layerSetSaturation(float3(background), layerSaturation(float3(layer))), layerLuminosity(float3(background))));
-    if (mode < 23.5) return half3(layerSetLuminosity(float3(layer), layerLuminosity(float3(background))));
-    if (mode < 24.5) return half3(layerSetLuminosity(float3(background), layerLuminosity(float3(layer))));
+    if (mode < 18.5) return clamp(background + vec<T, 3>(2.0) * layer - vec<T, 3>(1.0), vec<T, 3>(0.0), vec<T, 3>(1.0));
+    if (mode < 19.5) return select(max(background, vec<T, 3>(2.0) * layer - vec<T, 3>(1.0)), min(background, vec<T, 3>(2.0) * layer), layer < vec<T, 3>(0.5));
+    if (mode < 20.5) return step(vec<T, 3>(0.5), layerVividLight(background, layer));
+    if (mode < 21.5) return vec<T, 3>(layerSetLuminosity(layerSetSaturation(float3(layer), layerSaturation(float3(background))), layerLuminosity(float3(background))));
+    if (mode < 22.5) return vec<T, 3>(layerSetLuminosity(layerSetSaturation(float3(background), layerSaturation(float3(layer))), layerLuminosity(float3(background))));
+    if (mode < 23.5) return vec<T, 3>(layerSetLuminosity(float3(layer), layerLuminosity(float3(background))));
+    if (mode < 24.5) return vec<T, 3>(layerSetLuminosity(float3(background), layerLuminosity(float3(layer))));
     return layer;
 }
 
-static inline half combineInnerMaskCoverage(half current, half maskValue, int blendMode, bool hasExistingMask) {
-    const half clampedMask = clamp(maskValue, half(0.0), half(1.0));
+template<typename T>
+static inline T combineInnerMaskCoverage(T current, T maskValue, int blendMode, bool hasExistingMask) {
+    const T clampedMask = clamp(maskValue, T(0.0), T(1.0));
     if (!hasExistingMask) {
         if (blendMode == 4) {
-            return half(1.0) - clampedMask;
+            return T(1.0) - clampedMask;
         }
         return clampedMask;
     }
 
     switch (blendMode) {
         case 2:
-            return clamp(current + clampedMask, half(0.0), half(1.0));
+            return clamp(current + clampedMask, T(0.0), T(1.0));
         case 3:
-            return clamp(current * clampedMask, half(0.0), half(1.0));
+            return clamp(current * clampedMask, T(0.0), T(1.0));
         case 4:
-            return clamp(current * (half(1.0) - clampedMask), half(0.0), half(1.0));
+            return clamp(current * (T(1.0) - clampedMask), T(0.0), T(1.0));
         case 1:
         case 0:
         default:
@@ -208,22 +214,39 @@ static inline half combineInnerMaskCoverage(half current, half maskValue, int bl
     }
 }
 
-kernel void InnerLayerComposite(texture2d<half, access::write> outputTexture [[texture(0)]],
-                                texture2d<half, access::read> backgroundTexture [[texture(1)]],
-                                texture2d<half, access::sample> layerTexture [[texture(2)]],
-                                texture2d<half, access::sample> maskTexture [[texture(3)]],
-                                texture2d<half, access::sample> compositingMaskTexture [[texture(4)]],
-                                constant float4 &normalizedFrame [[buffer(0)]],
-                                constant float4 &contentRegion [[buffer(1)]],
-                                constant float4 &layerOptions [[buffer(2)]],
-                                constant float4 &maskOptions [[buffer(3)]],
-                                constant float2 &maskCoverage [[buffer(4)]],
-                                constant float4 &compositingMaskOptions [[buffer(5)]],
-                                constant float2 &compositingMaskCoverage [[buffer(6)]],
-                                constant float4 &tint [[buffer(7)]],
-                                constant bool &hasTint [[buffer(8)]],
-                                uint2 grid [[thread_position_in_grid]]) {
-    const half4 background = backgroundTexture.read(grid);
+static inline half4 sampleInnerLayer(texture2d<half, access::sample> source, sampler filter, float2 uv) {
+    return source.sample(filter, uv);
+}
+
+static inline float4 sampleInnerLayer(texture2d<float, access::sample> source, sampler, float2 uv) {
+    const int2 size = int2(source.get_width(), source.get_height());
+    const float2 coordinate = clamp(uv, float2(0), float2(1)) * float2(size) - .5f;
+    const int2 base = int2(floor(coordinate));
+    const float2 fraction = fract(coordinate);
+    const float4 upperLeft = source.read(uint2(clamp(base, int2(0), size - 1)));
+    const float4 upperRight = source.read(uint2(clamp(base + int2(1, 0), int2(0), size - 1)));
+    const float4 lowerLeft = source.read(uint2(clamp(base + int2(0, 1), int2(0), size - 1)));
+    const float4 lowerRight = source.read(uint2(clamp(base + int2(1, 1), int2(0), size - 1)));
+    return mix(mix(upperLeft, upperRight, fraction.x), mix(lowerLeft, lowerRight, fraction.x), fraction.y);
+}
+
+template<typename T>
+static void compositeInnerLayer(texture2d<T, access::write> outputTexture,
+                                texture2d<T, access::read> backgroundTexture,
+                                texture2d<T, access::sample> layerTexture,
+                                texture2d<T, access::sample> maskTexture,
+                                texture2d<T, access::sample> compositingMaskTexture,
+                                constant float4 &normalizedFrame,
+                                constant float4 &contentRegion,
+                                constant float4 &layerOptions,
+                                constant float4 &maskOptions,
+                                constant float2 &maskCoverage,
+                                constant float4 &compositingMaskOptions,
+                                constant float2 &compositingMaskCoverage,
+                                constant float4 &tint,
+                                constant bool &hasTint,
+                                uint2 grid) {
+    const vec<T, 4> background = backgroundTexture.read(grid);
     const float outputWidth = float(outputTexture.get_width());
     const float outputHeight = float(outputTexture.get_height());
     // 使用像素中心，完整同尺寸图层不发生随 tile 尺寸变化的重采样。
@@ -242,34 +265,34 @@ kernel void InnerLayerComposite(texture2d<half, access::write> outputTexture [[t
     const float2 contentOrigin = contentRegion.xy;
     const float2 contentSize = max(contentRegion.zw, float2(0.0001));
     const float2 layerUV = contentOrigin + regionUV * contentSize;
-    const half4 layer = layerTexture.sample(quadSampler, layerUV);
+    const vec<T, 4> layer = sampleInnerLayer(layerTexture, quadSampler, layerUV);
     // 图层纹理为预乘 alpha；混合公式在直通颜色上计算，最终再按覆盖率合成预乘结果。
-    const half backgroundAlpha = clamp(background.a, half(0.0), half(1.0));
-    const half3 backgroundColor = backgroundAlpha > half(0.0001) ? background.rgb / backgroundAlpha : half3(0.0);
-    half layerAlpha = clamp(layer.a, half(0.0), half(1.0));
-    half3 layerColor = layerAlpha > half(0.0001) ? layer.rgb / layerAlpha : half3(0.0);
+    const T backgroundAlpha = clamp(background.a, T(0.0), T(1.0));
+    const vec<T, 3> backgroundColor = backgroundAlpha > (sizeof(T) == sizeof(float) ? T(0) : T(0.0001)) ? background.rgb / backgroundAlpha : vec<T, 3>(0.0);
+    T layerAlpha = clamp(layer.a, T(0.0), T(1.0));
+    vec<T, 3> layerColor = layerAlpha > (sizeof(T) == sizeof(float) ? T(0) : T(0.0001)) ? layer.rgb / layerAlpha : vec<T, 3>(0.0);
     if (hasTint && tint.a > 0.0) {
-        layerColor = half3(tint.rgb);
-        layerAlpha *= half(clamp(tint.a, 0.0, 1.0));
+        layerColor = vec<T, 3>(tint.rgb);
+        layerAlpha *= T(clamp(tint.a, 0.0, 1.0));
     }
 
-    half coverage = half(clamp(layerOptions.x, 0.0, 1.0));
+    T coverage = T(clamp(layerOptions.x, 0.0, 1.0));
     coverage *= layerAlpha;
-    half combinedMaskCoverage = half(1.0);
+    T combinedMaskCoverage = T(1.0);
     bool hasCombinedMask = false;
 
     if (maskOptions.x > 0.5) {
-        half maskValue = readInnerMaskComponent(maskTexture.sample(quadSampler, regionUV), maskOptions.y);
+        T maskValue = readInnerMaskComponent(sampleInnerLayer(maskTexture, quadSampler, regionUV), maskOptions.y);
         if (maskOptions.w > 0.5) {
-            maskValue = half(1.0) - maskValue;
+            maskValue = T(1.0) - maskValue;
         }
-        const half feather = half(clamp(maskCoverage.y, 0.0, 1.0));
-        if (feather > 0.0h) {
-            const half low = max(0.0h, 0.5h - feather * 0.5h);
-            const half high = min(1.0h, 0.5h + feather * 0.5h);
+        const T feather = T(clamp(maskCoverage.y, 0.0, 1.0));
+        if (feather > T(0.0)) {
+            const T low = max(T(0.0), T(0.5) - feather * T(0.5));
+            const T high = min(T(1.0), T(0.5) + feather * T(0.5));
             maskValue = smoothstep(low, high, maskValue);
         }
-        maskValue *= half(clamp(maskCoverage.x, 0.0, 1.0));
+        maskValue *= T(clamp(maskCoverage.x, 0.0, 1.0));
         combinedMaskCoverage = combineInnerMaskCoverage(combinedMaskCoverage,
                                                         maskValue,
                                                         int(maskOptions.z),
@@ -278,17 +301,17 @@ kernel void InnerLayerComposite(texture2d<half, access::write> outputTexture [[t
     }
 
     if (compositingMaskOptions.x > 0.5) {
-        half maskValue = readInnerMaskComponent(compositingMaskTexture.sample(quadSampler, outputUV), compositingMaskOptions.y);
+        T maskValue = readInnerMaskComponent(sampleInnerLayer(compositingMaskTexture, quadSampler, outputUV), compositingMaskOptions.y);
         if (compositingMaskOptions.w > 0.5) {
-            maskValue = half(1.0) - maskValue;
+            maskValue = T(1.0) - maskValue;
         }
-        const half feather = half(clamp(compositingMaskCoverage.y, 0.0, 1.0));
-        if (feather > 0.0h) {
-            const half low = max(0.0h, 0.5h - feather * 0.5h);
-            const half high = min(1.0h, 0.5h + feather * 0.5h);
+        const T feather = T(clamp(compositingMaskCoverage.y, 0.0, 1.0));
+        if (feather > T(0.0)) {
+            const T low = max(T(0.0), T(0.5) - feather * T(0.5));
+            const T high = min(T(1.0), T(0.5) + feather * T(0.5));
             maskValue = smoothstep(low, high, maskValue);
         }
-        maskValue *= half(clamp(compositingMaskCoverage.x, 0.0, 1.0));
+        maskValue *= T(clamp(compositingMaskCoverage.x, 0.0, 1.0));
         combinedMaskCoverage = combineInnerMaskCoverage(combinedMaskCoverage,
                                                         maskValue,
                                                         int(compositingMaskOptions.z),
@@ -307,14 +330,54 @@ kernel void InnerLayerComposite(texture2d<half, access::write> outputTexture [[t
         const float2 distanceToEdge = min(pixelInLayer, layerPixelSize - pixelInLayer);
         const float softness = layerOptions.w > 0.5 ? 1.5 : 1.0;
         const float cornerCoverage = smoothstep(0.0, softness, min(distanceToEdge.x, distanceToEdge.y) / radius);
-        coverage *= half(cornerCoverage);
+        coverage *= T(cornerCoverage);
     }
 
-    const half3 blended = blendInnerLayer(backgroundColor, layerColor, layerOptions.y);
-    const half3 rgb = background.rgb * (1.0h - coverage)
-        + coverage * ((1.0h - backgroundAlpha) * layerColor + backgroundAlpha * blended);
-    const half alpha = backgroundAlpha + (1.0h - backgroundAlpha) * coverage;
-    outputTexture.write(half4(rgb, alpha), grid);
+    const vec<T, 3> blended = blendInnerLayer(backgroundColor, layerColor, layerOptions.y);
+    const vec<T, 3> rgb = background.rgb * (T(1.0) - coverage)
+        + coverage * ((T(1.0) - backgroundAlpha) * layerColor + backgroundAlpha * blended);
+    const T alpha = backgroundAlpha + (T(1.0) - backgroundAlpha) * coverage;
+    outputTexture.write(vec<T, 4>(rgb, alpha), grid);
+}
+
+kernel void InnerLayerComposite(texture2d<half, access::write> outputTexture [[texture(0)]],
+                                texture2d<half, access::read> backgroundTexture [[texture(1)]],
+                                texture2d<half, access::sample> layerTexture [[texture(2)]],
+                                texture2d<half, access::sample> maskTexture [[texture(3)]],
+                                texture2d<half, access::sample> compositingMaskTexture [[texture(4)]],
+                                constant float4 &normalizedFrame [[buffer(0)]],
+                                constant float4 &contentRegion [[buffer(1)]],
+                                constant float4 &layerOptions [[buffer(2)]],
+                                constant float4 &maskOptions [[buffer(3)]],
+                                constant float2 &maskCoverage [[buffer(4)]],
+                                constant float4 &compositingMaskOptions [[buffer(5)]],
+                                constant float2 &compositingMaskCoverage [[buffer(6)]],
+                                constant float4 &tint [[buffer(7)]],
+                                constant bool &hasTint [[buffer(8)]],
+                                uint2 grid [[thread_position_in_grid]]) {
+    compositeInnerLayer(outputTexture, backgroundTexture, layerTexture, maskTexture, compositingMaskTexture,
+        normalizedFrame, contentRegion, layerOptions, maskOptions, maskCoverage, compositingMaskOptions,
+        compositingMaskCoverage, tint, hasTint, grid);
+}
+
+kernel void InnerLayerCompositeFloat32(texture2d<float, access::write> outputTexture [[texture(0)]],
+                                texture2d<float, access::read> backgroundTexture [[texture(1)]],
+                                texture2d<float, access::sample> layerTexture [[texture(2)]],
+                                texture2d<float, access::sample> maskTexture [[texture(3)]],
+                                texture2d<float, access::sample> compositingMaskTexture [[texture(4)]],
+                                constant float4 &normalizedFrame [[buffer(0)]],
+                                constant float4 &contentRegion [[buffer(1)]],
+                                constant float4 &layerOptions [[buffer(2)]],
+                                constant float4 &maskOptions [[buffer(3)]],
+                                constant float2 &maskCoverage [[buffer(4)]],
+                                constant float4 &compositingMaskOptions [[buffer(5)]],
+                                constant float2 &compositingMaskCoverage [[buffer(6)]],
+                                constant float4 &tint [[buffer(7)]],
+                                constant bool &hasTint [[buffer(8)]],
+                                uint2 grid [[thread_position_in_grid]]) {
+    compositeInnerLayer(outputTexture, backgroundTexture, layerTexture, maskTexture, compositingMaskTexture,
+        normalizedFrame, contentRegion, layerOptions, maskOptions, maskCoverage, compositingMaskOptions,
+        compositingMaskCoverage, tint, hasTint, grid);
 }
 
 static inline half innerCoverageMaskComponentValue(half4 color, int component) {

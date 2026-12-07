@@ -7,16 +7,14 @@
 #include <metal_stdlib>
 using namespace metal;
 
-kernel void PixelGraphOperation(texture2d<half, access::write> output [[texture(0)]],
-    texture2d<half, access::read> source [[texture(1)]], texture2d<half, access::read> background [[texture(2)]],
-    texture2d<half, access::read> mask [[texture(3)]], constant int &operation [[buffer(0)]],
-    constant float4 &r [[buffer(1)]], constant float4 &g [[buffer(2)]], constant float4 &b [[buffer(3)]],
-    constant float4 &a [[buffer(4)]], constant float4 &bias [[buffer(5)]], constant float4 &maximum [[buffer(6)]],
-    uint2 p [[thread_position_in_grid]]) {
+template<typename T>
+static void evaluatePixelGraph(texture2d<T, access::write> output, texture2d<T, access::read> source,
+    texture2d<T, access::read> background, texture2d<T, access::read> mask, int operation,
+    float4 r, float4 g, float4 b, float4 a, float4 bias, float4 maximum, uint2 p) {
     if (p.x >= output.get_width() || p.y >= output.get_height()) return;
     // 数值覆盖直接乘入完整预乘 RGBA，无需透明底图或中间覆盖表面。
     if (operation == 10) {
-        output.write(half4(float4(source.read(p)) * clamp(float(mask.read(p).r), 0.0f, 1.0f)), p);
+        output.write(vec<T, 4>(float4(source.read(p)) * clamp(float(mask.read(p).r), 0.0f, 1.0f)), p);
         return;
     }
     float4 s = float4(source.read(p)), d = float4(background.read(p)), m = float4(mask.read(p));
@@ -34,7 +32,25 @@ kernel void PixelGraphOperation(texture2d<half, access::write> output [[texture(
     else if (operation == 6) value.a = 1;
     else if (operation == 7) value = mix(d, s, clamp(m.r, 0.0f, 1.0f));
     else if (operation == 8) value = float4(s.a > 0 ? s.rgb * d.a / s.a : d.rgb, d.a);
-    output.write(half4(value), p);
+    output.write(vec<T, 4>(value), p);
+}
+
+kernel void PixelGraphOperation(texture2d<half, access::write> output [[texture(0)]],
+    texture2d<half, access::read> source [[texture(1)]], texture2d<half, access::read> background [[texture(2)]],
+    texture2d<half, access::read> mask [[texture(3)]], constant int &operation [[buffer(0)]],
+    constant float4 &r [[buffer(1)]], constant float4 &g [[buffer(2)]], constant float4 &b [[buffer(3)]],
+    constant float4 &a [[buffer(4)]], constant float4 &bias [[buffer(5)]], constant float4 &maximum [[buffer(6)]],
+    uint2 p [[thread_position_in_grid]]) {
+    evaluatePixelGraph(output, source, background, mask, operation, r, g, b, a, bias, maximum, p);
+}
+
+kernel void PixelGraphOperationFloat32(texture2d<float, access::write> output [[texture(0)]],
+    texture2d<float, access::read> source [[texture(1)]], texture2d<float, access::read> background [[texture(2)]],
+    texture2d<float, access::read> mask [[texture(3)]], constant int &operation [[buffer(0)]],
+    constant float4 &r [[buffer(1)]], constant float4 &g [[buffer(2)]], constant float4 &b [[buffer(3)]],
+    constant float4 &a [[buffer(4)]], constant float4 &bias [[buffer(5)]], constant float4 &maximum [[buffer(6)]],
+    uint2 p [[thread_position_in_grid]]) {
+    evaluatePixelGraph(output, source, background, mask, operation, r, g, b, a, bias, maximum, p);
 }
 
 kernel void ImageRegionTransform(texture2d<half, access::write> output [[texture(0)]],
@@ -50,6 +66,35 @@ kernel void ImageRegionTransform(texture2d<half, access::write> output [[texture
     constexpr sampler transparent(coord::normalized, address::clamp_to_zero, filter::linear);
     constexpr sampler edge(coord::normalized, address::clamp_to_edge, filter::linear);
     output.write(abs(z) > 1e-8 ? (clamped ? source.sample(edge, sampleUV) : source.sample(transparent, sampleUV)) : half4(0), p);
+}
+
+// 显式读取四个样本，以相同权重覆盖不支持 Float32 硬件线性滤波的设备。
+kernel void ImageRegionTransformFloat32(texture2d<float, access::write> output [[texture(0)]],
+    texture2d<float, access::read> source [[texture(1)]], constant float4 &src [[buffer(0)]],
+    constant float4 &dst [[buffer(1)]], constant float4 &r0 [[buffer(2)]], constant float4 &r1 [[buffer(3)]],
+    constant float4 &r2 [[buffer(4)]], constant bool &clamped [[buffer(5)]], uint2 p [[thread_position_in_grid]]) {
+    if (p.x >= output.get_width() || p.y >= output.get_height()) return;
+    float2 uv = (float2(p) + .5f) / float2(output.get_width(), output.get_height());
+    float3 position = float3(dst.x + uv.x * dst.z, dst.y + (1 - uv.y) * dst.w, 1);
+    float z = dot(r2.xyz, position);
+    if (!isfinite(z) || abs(z) <= 1e-8f) { output.write(float4(0), p); return; }
+    float2 q = float2(dot(r0.xyz, position), dot(r1.xyz, position)) / z;
+    float2 pixel = float2(q.x - src.x, src.y + src.w - q.y) - .5f;
+    if (!all(isfinite(pixel)) || any(abs(pixel) >= 1e8f)) { output.write(float4(0), p); return; }
+    int2 base = int2(floor(pixel));
+    float2 fraction = fract(pixel);
+    int2 size = int2(source.get_width(), source.get_height());
+    float4 result = 0;
+    for (int y = 0; y <= 1; ++y) {
+        for (int x = 0; x <= 1; ++x) {
+            int2 index = base + int2(x, y);
+            if (clamped || (all(index >= 0) && all(index < size))) {
+                float2 weight = select(1 - fraction, fraction, bool2(x == 1, y == 1));
+                result += source.read(uint2(clamp(index, int2(0), size - 1))) * weight.x * weight.y;
+            }
+        }
+    }
+    output.write(result, p);
 }
 
 // 核心采样位置和滤波尺度只由全局逆映射决定，裁片尺寸不参与缩小相位。

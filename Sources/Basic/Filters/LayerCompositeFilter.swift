@@ -43,7 +43,7 @@ public struct LayerComposite: C7FilterProtocol {
     }
 
     public var modifier: ModifierEnum {
-        .compute(kernel: "InnerLayerComposite")
+        .compute(kernel: layerTexture.pixelFormat == .rgba32Float ? "InnerLayerCompositeFloat32" : "InnerLayerComposite")
     }
 
     public var kernelParameterBindings: [KernelParameterBinding] {

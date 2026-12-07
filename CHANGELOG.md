@@ -8,6 +8,12 @@ Harbeth 的公开变更按时间倒序记录，格式遵循 [Keep a Changelog](h
 
 > Target: Harbeth 3.0.0. This is a breaking upgrade from 2.x; read the [3.0 migration guide](docs/MIGRATION_3_CN.md) before adopting it.
 
+### 2026-12-07
+
+#### Added
+
+- 数值像素运算、线性区域采样与图层混合支持 Float32 执行，保留高位深来源的相邻色阶；现有半浮点内核沿用原精度。
+
 ### 2026-11-23
 
 #### Changed
