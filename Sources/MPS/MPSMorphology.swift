@@ -8,7 +8,7 @@
 import Foundation
 import MetalPerformanceShaders
 
-/// 基于 MPS 的矩形形态学原子。
+/// 基于 MPS 的有界矩形或圆形形态学原子。
 ///
 /// 内部使用全零 probe，因此与 MPS 的 area max/min 行为一致。kernel 统一收敛到
 /// `1...9` 的奇数，保持与现有 mask morphology 的边界一致。
@@ -23,13 +23,15 @@ public struct MPSMorphology: MPSKernelProtocol {
 
     public let operation: Operation
     public let kernelSize: Int
+    private let usesDisk: Bool
 
     public var modifier: ModifierEnum {
         .mps(performance: morphology)
     }
 
     public var factors: [Float] {
-        [operation == .dilate ? 1 : 0, Float(kernelSize)]
+        let fields: [Float] = [operation == .dilate ? 1 : 0, Float(kernelSize)]
+        return usesDisk ? fields + [1] : fields
     }
 
     public var memoryAccessPattern: MemoryAccessPattern {
@@ -48,25 +50,44 @@ public struct MPSMorphology: MPSKernelProtocol {
         self.init(operation: operation, kernelSize: kernelSize, device: HarbethContext.shared.device)
     }
 
+    /// 圆形 probe 仅用于归一化覆盖率，圆外样本对极值无贡献。
+    public init(operation: Operation, coverageDiskRadius radius: Int) throws {
+        guard (1...24).contains(radius) else {
+            throw HarbethError.filterParameterInvalid("覆盖率圆形半径必须在 1...24 像素之间。")
+        }
+        let width = radius * 2 + 1
+        let values: [Float] = (0..<(width * width)).map { index in
+            let x = index % width - radius
+            let y = index / width - radius
+            return x * x + y * y <= radius * radius ? 0 : 2
+        }
+        self.init(operation: operation, width: width, values: values, disk: true, device: HarbethContext.shared.device)
+    }
+
     init(operation: Operation, kernelSize: Int, device: MTLDevice) {
-        let normalizedKernelSize = Self.normalize(kernelSize)
+        let width = Self.normalize(kernelSize)
+        self.init(operation: operation, width: width,
+                  values: [Float](repeating: 0, count: width * width), disk: false, device: device)
+    }
+
+    private init(operation: Operation, width: Int, values: [Float], disk: Bool, device: MTLDevice) {
         self.operation = operation
-        self.kernelSize = normalizedKernelSize
-        let values = [Float](repeating: 0, count: normalizedKernelSize * normalizedKernelSize)
+        self.kernelSize = width
+        self.usesDisk = disk
         self.morphology = values.withUnsafeBufferPointer { buffer in
             switch operation {
             case .dilate:
                 MPSImageDilate(
                     device: device,
-                    kernelWidth: normalizedKernelSize,
-                    kernelHeight: normalizedKernelSize,
+                    kernelWidth: width,
+                    kernelHeight: width,
                     values: buffer.baseAddress!
                 )
             case .erode:
                 MPSImageErode(
                     device: device,
-                    kernelWidth: normalizedKernelSize,
-                    kernelHeight: normalizedKernelSize,
+                    kernelWidth: width,
+                    kernelHeight: width,
                     values: buffer.baseAddress!
                 )
             }
