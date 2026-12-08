@@ -8,6 +8,7 @@
 import Foundation
 import MetalKit
 import QuartzCore
+import os
 #if canImport(AVFoundation)
 import AVFoundation
 #endif
@@ -90,6 +91,7 @@ open class RenderView: MTKView {
     }
 
     public private(set) var currentRenderedFrame: RenderedFrame?
+    private var scheduledPresentationTraceSample: UInt64?
 
     /// The output contract is automatically configured SDR/EDR according to `RenderedFrame`;
     /// the bare texture path is still SDR by default.
@@ -587,7 +589,13 @@ extension RenderView: PreviewDisplaying {
         if previousFrame?.cacheIdentity.fingerprint != frame?.cacheIdentity.fingerprint {
             clearPreviewHostRuntimeSummary(for: previousFrame)
         }
+        if frame?.presentationTraceSample != previousFrame?.presentationTraceSample {
+            scheduledPresentationTraceSample = nil
+        }
         currentRenderedFrame = frame
+        if let sample = frame?.presentationTraceSample {
+            Self.tracePresentation("FrameHostReceived", sample: sample, time: CACurrentMediaTime())
+        }
         texture = frame?.texture
         applyPreviewDisplayConfiguration(for: frame)
         let hint = frame?.frameHostRuntimeHint
@@ -657,6 +665,29 @@ extension RenderView: MTKViewDelegate {
         renderEncoder.endEncoding()
 
         currentRenderedFrame?.lease?.retainUntilCompleted(by: commandBuffer)
+        if let sample = currentRenderedFrame?.presentationTraceSample, scheduledPresentationTraceSample != sample {
+            scheduledPresentationTraceSample = sample
+            commandBuffer.addCompletedHandler { command in
+                if command.status == .completed, command.gpuEndTime > 0 {
+                    Self.tracePresentation("MetalDrawGPUCompleted", sample: sample, time: command.gpuEndTime)
+                }
+            }
+            if #available(macOS 10.15.4, macCatalyst 13.4, *) {
+                drawable.addPresentedHandler { [weak self] drawable in
+                    let time = drawable.presentedTime
+                    if time > 0 {
+                        Self.tracePresentation("MetalDrawablePresented", sample: sample, time: time)
+                    } else {
+                        Self.tracePresentation("MetalDrawableDropped", sample: sample, time: CACurrentMediaTime())
+                        // 同一图像的下一次绘制仍可成为首个真正显示的 drawable。
+                        Task { @MainActor [weak self] in
+                            guard let self, self.scheduledPresentationTraceSample == sample else { return }
+                            self.scheduledPresentationTraceSample = nil
+                        }
+                    }
+                }
+            }
+        }
         commandBuffer.present(drawable)
         if let completion {
             Self.completeDraw(on: commandBuffer, texture: texture, completion: completion)
@@ -679,7 +710,22 @@ extension RenderView: MTKViewDelegate {
     }
 }
 
+extension RenderedFrame {
+    static let presentationTraceKey = "previewPresentationTraceSample"
+
+    var presentationTraceSample: UInt64? {
+        metadata[Self.presentationTraceKey].flatMap(UInt64.init)
+    }
+}
+
 private extension RenderView {
+    nonisolated static let presentationLog = OSLog(subsystem: "com.harbeth.preview", category: "FramePresentation")
+
+    nonisolated static func tracePresentation(_ stage: StaticString, sample: UInt64, time: TimeInterval) {
+        os_log(.default, log: presentationLog, "%{public}@ sample=%{public}llu time=%{public}.9f",
+            String(describing: stage), sample, time)
+    }
+
     private static func displayMode(for timingPolicy: PreviewHostTimingPolicy?) -> PreviewHostDisplayMode {
         switch timingPolicy {
         case .lowLatency:
@@ -867,6 +913,9 @@ private extension RenderView {
         recordPreviewHostLifecycleResumeIfNeeded()
         recordPreviewHostVisibilityResumeIfNeeded()
         let enqueueSucceeded = enqueueSampleBufferPreviewFrame(sampleBuffer, allowRecovery: true)
+        if enqueueSucceeded, let sample = frame.presentationTraceSample {
+            Self.tracePresentation("SampleBufferEnqueued", sample: sample, time: CACurrentMediaTime())
+        }
         if enqueueSucceeded == false {
             recordPreviewHostFailure(.sampleBufferEnqueueFailed)
             return false

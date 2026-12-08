@@ -8,6 +8,12 @@ Harbeth 的公开变更按时间倒序记录，格式遵循 [Keep a Changelog](h
 
 > Target: Harbeth 3.0.0. This is a breaking upgrade from 2.x; read the [3.0 migration guide](docs/MIGRATION_3_CN.md) before adopting it.
 
+### 2026-12-08
+
+#### Added
+
+- 预览帧可携带单次采样标识，显示宿主分别记录 Metal GPU 完成、drawable 实际呈现和 Sample Buffer 入队，便于与上游输入事件关联。
+
 ### 2026-12-07
 
 #### Added

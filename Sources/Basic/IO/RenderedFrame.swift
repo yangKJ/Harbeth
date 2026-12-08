@@ -1280,6 +1280,20 @@ extension RenderedFrame {
         return output
     }
 
+    /// 只为显式采样的帧附加显示追踪标识，保留帧宿主、纹理租约和渲染身份。
+    public func tracingPresentation(_ sampleID: UInt64) -> RenderedFrame {
+        var tracedMetadata = metadata
+        tracedMetadata[Self.presentationTraceKey] = String(sampleID)
+        return RenderedFrame(
+            texture: texture, colorSpace: colorSpace, outputColorSpaceContract: outputColorSpaceContract,
+            outputToneMappingPolicy: outputToneMappingPolicy, sourceDescriptor: sourceDescriptor,
+            derivative: derivative, resolvedOutputSize: resolvedOutputSize, renderIntent: renderIntent,
+            sourceTier: sourceTier, alphaType: alphaType, cachePolicy: cachePolicy, semantic: semantic,
+            orientation: orientation, profile: profile, token: token, metadata: tracedMetadata,
+            lease: lease, previewHostPayload: previewHostPayload, sourceOwner: sourceOwner
+        )
+    }
+
     func retainingSourceFrame(_ source: RenderedFrame, inheritingMetadata: Bool = false) -> RenderedFrame {
         let aliasesSource = texture === source.texture
         var mergedMetadata = source.metadata
