@@ -672,6 +672,8 @@ extension RenderView: MTKViewDelegate {
                     Self.tracePresentation("MetalDrawGPUCompleted", sample: sample, time: command.gpuEndTime)
                 }
             }
+            #if !targetEnvironment(simulator)
+            // 模拟器 SDK 不提供 drawable 的呈现回调和呈现时间。
             if #available(macOS 10.15.4, macCatalyst 13.4, *) {
                 drawable.addPresentedHandler { [weak self] drawable in
                     let time = drawable.presentedTime
@@ -687,6 +689,7 @@ extension RenderView: MTKViewDelegate {
                     }
                 }
             }
+            #endif
         }
         commandBuffer.present(drawable)
         if let completion {

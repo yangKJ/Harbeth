@@ -14,6 +14,10 @@ Harbeth 的公开变更按时间倒序记录，格式遵循 [Keep a Changelog](h
 
 - 预览帧可携带单次采样标识，显示宿主分别记录 Metal GPU 完成、drawable 实际呈现和 Sample Buffer 入队，便于与上游输入事件关联。
 
+#### Fixed
+
+- 修复 Apple 平台模拟器编译时缺少 Metal drawable 呈现回调的问题。模拟器继续记录 GPU 完成，支持该回调的平台继续记录屏幕呈现。
+
 ### 2026-12-07
 
 #### Added
