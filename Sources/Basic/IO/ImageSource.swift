@@ -315,6 +315,11 @@ public enum ImageSource {
     }
 
     var resolutionFingerprint: String {
+        resolutionFingerprint(checksum: { $0.resolutionChecksum })
+    }
+
+    /// 使用外部提供的 Data checksum 生成来源身份，供同一请求内复用已计算的结果。
+    func resolutionFingerprint(checksum: (Data) -> UInt64) -> String {
         switch self {
         case .renderedFrame(let frame):
             return [
@@ -370,12 +375,12 @@ public enum ImageSource {
             return [
                 descriptor.fingerprint,
                 "bytes=\(data.count)",
-                "checksum=\(data.resolutionChecksum)"
+                "checksum=\(checksum(data))"
             ].joined(separator: "|")
         case .asset(let asset):
             return [
                 descriptor.fingerprint,
-                asset.storage.resolutionFingerprint
+                asset.storage.resolutionFingerprint(checksum: checksum)
             ].joined(separator: "|")
         }
     }
@@ -404,21 +409,29 @@ private extension ImageSourceSizePolicy {
 
 private extension ImageAsset.Storage {
     var resolutionFingerprint: String {
+        resolutionFingerprint(checksum: { $0.resolutionChecksum })
+    }
+
+    func resolutionFingerprint(checksum: (Data) -> UInt64) -> String {
         switch self {
         case .url(let url):
             return "url=\(url.absoluteString)"
         case .data(let data):
-            return "data=\(data.count)|checksum=\(data.resolutionChecksum)"
+            return "data=\(data.count)|checksum=\(checksum(data))"
         case .cgImage(let image):
             return "cgImage=\(image.width)x\(image.height)"
         }
     }
 }
 
-private extension Data {
+extension Data {
     var resolutionChecksum: UInt64 {
         var hasher = ImageContentHasher()
-        for byte in self { hasher.combine(byte) }
+        withUnsafeBytes { buffer in
+            for byte in buffer {
+                hasher.combine(byte)
+            }
+        }
         return hasher.value
     }
 }

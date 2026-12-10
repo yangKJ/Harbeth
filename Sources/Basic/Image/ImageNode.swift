@@ -19,9 +19,21 @@ protocol ImagePromise {
 }
 
 /// 同一次请求共享源物化结果；独立请求之间不共享可变纹理快照。
-final class ImageNodeSourcePreparation {
+final class ImageNodeSourcePreparation: @unchecked Sendable {
     private let lock = NSLock()
     private var textures: [String: MTLTexture] = [:]
+    private var checksums: [Data: UInt64] = [:]
+
+    func fingerprint(for source: ImageSource) -> String {
+        source.resolutionFingerprint { data in
+            lock.withLock {
+                if let checksum = checksums[data] { return checksum }
+                let checksum = data.resolutionChecksum
+                checksums[data] = checksum
+                return checksum
+            }
+        }
+    }
 
     func texture(for source: ImageSource) throws -> MTLTexture {
         switch source {
@@ -33,8 +45,8 @@ final class ImageNodeSourcePreparation {
             return try source.makeTexture()
         default: break
         }
+        let key = fingerprint(for: source)
         return try lock.withLock {
-            let key = source.resolutionFingerprint
             if let texture = textures[key] { return texture }
             let texture = try source.makeTexture()
             textures[key] = texture
@@ -599,14 +611,15 @@ extension ImageNode {
                 preconditionFailure("上游执行快照必须先于当前节点准备。")
             }
             renderRecipe = preparedInput.renderRecipe.with(outputCachePolicy: policy)
-            let cacheKey = resolutionFingerprint(profile: profile, derivative: effectiveDerivative)
+            let cacheKey = policy == .persistent
+                ? resolutionFingerprint(profile: profile, derivative: effectiveDerivative, sources: sources) : nil
             renderTextureClosure = {
-                if policy == .persistent,
+                if let cacheKey,
                    let cached = HarbethContext.shared.cachedResolvedTexture(for: cacheKey) {
                     return cached
                 }
                 let texture = try preparedInput.renderTexture()
-                if policy == .persistent {
+                if let cacheKey {
                     HarbethContext.shared.storeResolvedTexture(texture, for: cacheKey)
                 }
                 return texture
@@ -641,7 +654,8 @@ extension ImageNode {
         outputColorSpace: ImageColorSpaceContract? = nil,
         metadata: [String: String] = [:]
     ) throws -> RenderedFrame {
-        let monitoringIdentifier = self.monitoringIdentifier
+        let sources = ImageNodeSourcePreparation()
+        let monitoringIdentifier = self.monitoringIdentifier(sources: sources)
         let monitorEnabled = HarbethContext.shared.enablePerformanceMonitor
         if monitorEnabled { HarbethContext.shared.performanceMonitor.beginMonitoring(monitoringIdentifier) }
         defer {
@@ -653,7 +667,8 @@ extension ImageNode {
         let prepared = try prepareExecution(
             profile: profile,
             derivative: derivative,
-            executionIdentifier: monitoringIdentifier
+            executionIdentifier: monitoringIdentifier,
+            sources: sources
         )
         return try makeFrame(
             prepared: prepared,
@@ -792,7 +807,8 @@ extension ImageNode {
         submissionPolicy: RenderSubmissionPolicy = .independent,
         complete: @escaping @Sendable (Result<RenderedFrame, HarbethError>) -> Void
     ) -> RenderSubmissionHandle {
-        let monitoringIdentifier = self.monitoringIdentifier
+        let sources = ImageNodeSourcePreparation()
+        let monitoringIdentifier = self.monitoringIdentifier(sources: sources)
         let monitoringToken = "\(monitoringIdentifier).submission.\(UUID().uuidString)"
         let monitorEnabled = HarbethContext.shared.enablePerformanceMonitor
         if monitorEnabled {
@@ -813,7 +829,8 @@ extension ImageNode {
             execute: { submission in
                 do {
                     let node = state.value.node
-                    let prepared = try node.prepareExecution(profile: state.value.profile, derivative: state.value.derivative, executionIdentifier: monitoringToken)
+                    let prepared = try node.prepareExecution(profile: state.value.profile, derivative: state.value.derivative,
+                                                             executionIdentifier: monitoringToken, sources: sources)
                     if let transmitManagedTexture = prepared.transmitManagedTextureClosure {
                         transmitManagedTexture(submission) { result in
                             switch result {
@@ -825,7 +842,7 @@ extension ImageNode {
                                         lease: output.lease,
                                         outputColorSpace: state.value.outputColorSpace,
                                         metadata: state.value.metadata,
-                                        frameIdentifier: state.value.node.monitoringIdentifier,
+                                        frameIdentifier: monitoringIdentifier,
                                         metricsIdentifier: monitoringToken
                                     )
                                     if submission.deliver({ finish(.success(frame)) }) == false {
@@ -845,7 +862,7 @@ extension ImageNode {
                         prepared: prepared,
                         outputColorSpace: state.value.outputColorSpace,
                         metadata: state.value.metadata,
-                        frameIdentifier: node.monitoringIdentifier,
+                        frameIdentifier: monitoringIdentifier,
                         metricsIdentifier: monitoringToken
                     )
                     submission.deliver { finish(.success(frame)) }
@@ -860,11 +877,12 @@ extension ImageNode {
     public func startRenderFrameTask(profile: RenderProfile = .stablePreview,
                                      derivative: ImageDerivativeSpec? = nil,
                                      metadata: [String: String] = [:]) throws -> RenderTask<RenderedFrame> {
-        let monitoringIdentifier = self.monitoringIdentifier
+        let sources = ImageNodeSourcePreparation()
+        let monitoringIdentifier = self.monitoringIdentifier(sources: sources)
         let monitorEnabled = HarbethContext.shared.enablePerformanceMonitor
         if monitorEnabled { HarbethContext.shared.performanceMonitor.beginMonitoring(monitoringIdentifier) }
         defer { if monitorEnabled { HarbethContext.shared.performanceMonitor.endMonitoring(monitoringIdentifier) } }
-        let prepared = try prepareExecution(profile: profile, derivative: derivative, executionIdentifier: monitoringIdentifier)
+        let prepared = try prepareExecution(profile: profile, derivative: derivative, executionIdentifier: monitoringIdentifier, sources: sources)
         let frame = try makeFrame(prepared: prepared, outputColorSpace: nil, metadata: metadata,
                                   frameIdentifier: monitoringIdentifier, metricsIdentifier: monitoringIdentifier)
         return .completed(identifier: frame.identifier, output: frame, diagnostics: prepared.diagnostics)
@@ -875,23 +893,25 @@ extension ImageNode {
     }
 
     private func makeTexture(profile: RenderProfile, derivative: ImageDerivativeSpec?, executionIdentifier: String?) throws -> MTLTexture {
-        let effectiveCachePolicy = resolvedCachePolicy
-        let fingerprint = resolutionFingerprint(profile: profile, derivative: derivative)
-        if effectiveCachePolicy == .persistent,
+        let sources = ImageNodeSourcePreparation()
+        let fingerprint = resolvedCachePolicy == .persistent
+            ? resolutionFingerprint(profile: profile, derivative: derivative, sources: sources) : nil
+        if let fingerprint,
            let cached = HarbethContext.shared.cachedResolvedTexture(for: fingerprint) {
             HarbethContext.shared.performanceMonitor.recordImageResolutionCacheLookup("imageResolution", hit: true)
             return cached
         }
-        if effectiveCachePolicy == .persistent {
+        if fingerprint != nil {
             HarbethContext.shared.performanceMonitor.recordImageResolutionCacheLookup("imageResolution", hit: false)
         }
         let texture = try makeTextureUncached(
             profile: profile,
             derivative: derivative,
             samplerDescriptor: resolvedSamplerDescriptor,
-            executionIdentifier: executionIdentifier
+            executionIdentifier: executionIdentifier,
+            sources: sources
         )
-        if effectiveCachePolicy == .persistent {
+        if let fingerprint {
             HarbethContext.shared.storeResolvedTexture(texture, for: fingerprint)
         }
         return texture
@@ -900,7 +920,7 @@ extension ImageNode {
     public func makeDebugSnapshot(profile: RenderProfile = .stablePreview, derivative: ImageDerivativeSpec? = nil) throws -> RenderGraphDebugSnapshot {
         let sources = ImageNodeSourcePreparation()
         let plan = try makeRenderPlan(profile: profile, derivative: derivative, sources: sources)
-        let graph = try plan.imageGraph ?? makeImageGraph(profile: profile, derivative: derivative)
+        let graph = try plan.imageGraph ?? makeImageGraph(profile: profile, derivative: derivative, sources: sources)
         let renderRecipe = try makeRenderRecipe(
             profile: profile,
             derivative: derivative,
@@ -916,7 +936,11 @@ extension ImageNode {
     }
 
     public func makeImageGraph(profile: RenderProfile = .stablePreview, derivative: ImageDerivativeSpec? = nil) throws -> ImageGraph {
-        let builder = ImageGraphBuilder(profile: profile, derivative: derivative ?? profile.defaultDerivativeSpec)
+        try makeImageGraph(profile: profile, derivative: derivative, sources: nil)
+    }
+
+    private func makeImageGraph(profile: RenderProfile, derivative: ImageDerivativeSpec?, sources: ImageNodeSourcePreparation?) throws -> ImageGraph {
+        let builder = ImageGraphBuilder(profile: profile, derivative: derivative ?? profile.defaultDerivativeSpec, sources: sources)
         return try builder.build(from: self)
     }
 
@@ -1374,13 +1398,16 @@ extension ImageNode {
 
     public func makeRenderRequest(profile: RenderProfile = .stablePreview, derivative: ImageDerivativeSpec? = nil) throws -> RenderRequest {
         let effectiveDerivative = derivative ?? profile.defaultDerivativeSpec
+        let sources = ImageNodeSourcePreparation()
+        let monitoringIdentifier = self.monitoringIdentifier(sources: sources)
         let prepared = try prepareExecution(
             profile: profile,
             derivative: effectiveDerivative,
-            executionIdentifier: monitoringIdentifier
+            executionIdentifier: monitoringIdentifier,
+            sources: sources
         )
         let attachmentPolicies = prepared.diagnostics.outputAttachmentDebugPolicies
-        let preparedAttachmentRoute = try prepareAttachmentRoute(profile: profile)
+        let preparedAttachmentRoute = try prepareAttachmentRoute(profile: profile, sources: sources)
         return RenderRequest.makeFrameBackedRequest(
             compilationSource: prepared.diagnostics.compilationSource,
             profile: profile,
@@ -1496,13 +1523,15 @@ extension ImageNode: ImagePromise {
         profile: RenderProfile,
         derivative: ImageDerivativeSpec?,
         samplerDescriptor: ImageSamplerDescriptor,
-        executionIdentifier: String?
+        executionIdentifier: String?,
+        sources: ImageNodeSourcePreparation
     ) throws -> MTLTexture {
         let prepared = try prepareExecution(
             profile: profile,
             derivative: derivative,
             executionIdentifier: executionIdentifier,
-            samplerDescriptorOverride: samplerDescriptor
+            samplerDescriptorOverride: samplerDescriptor,
+            sources: sources
         )
         let texture = try prepared.renderTexture()
         if let source = prepared.primarySource.retainedFrame, source.texture === texture {
@@ -1511,9 +1540,9 @@ extension ImageNode: ImagePromise {
         return texture
     }
 
-    func resolutionFingerprint(profile: RenderProfile = .stablePreview, derivative: ImageDerivativeSpec? = nil) -> String {
+    func resolutionFingerprint(profile: RenderProfile = .stablePreview, derivative: ImageDerivativeSpec? = nil, sources: ImageNodeSourcePreparation? = nil) -> String {
         Self.resolutionFingerprint(
-            nodeFingerprint: nodeFingerprint,
+            nodeFingerprint: nodeFingerprint(sources: sources),
             profile: profile,
             derivative: derivative ?? profile.defaultDerivativeSpec,
             cachePolicy: resolvedCachePolicy,
@@ -1534,8 +1563,8 @@ extension ImageNode: ImagePromise {
         ].joined(separator: " || ")
     }
 
-    func makeOptimizedImageGraph(profile: RenderProfile = .stablePreview, derivative: ImageDerivativeSpec? = nil) throws -> ImageGraphOptimizationResult {
-        ImageGraphOptimizer.optimize(try makeImageGraph(profile: profile, derivative: derivative))
+    func makeOptimizedImageGraph(profile: RenderProfile = .stablePreview, derivative: ImageDerivativeSpec? = nil, sources: ImageNodeSourcePreparation? = nil) throws -> ImageGraphOptimizationResult {
+        ImageGraphOptimizer.optimize(try makeImageGraph(profile: profile, derivative: derivative, sources: sources))
     }
 
     func makeRenderPlan(
@@ -1555,7 +1584,7 @@ extension ImageNode: ImagePromise {
         while true {
             let sampler = samplerOverride ?? node.resolvedSamplerDescriptor
             let cacheKey = ImageNode.makeRenderPlanCacheKey(
-                nodeFingerprint: node.nodeFingerprint,
+                nodeFingerprint: node.nodeFingerprint(sources: sources),
                 profile: profile,
                 derivative: nextDerivative ?? profile.defaultDerivativeSpec,
                 samplerDescriptor: sampler
@@ -1566,7 +1595,7 @@ extension ImageNode: ImagePromise {
                 break
             }
             HarbethContext.shared.performanceMonitor.recordPipelineCacheLookup("renderPlan", hit: false)
-            let optimization = try node.makeOptimizedImageGraph(profile: profile, derivative: nextDerivative)
+            let optimization = try node.makeOptimizedImageGraph(profile: profile, derivative: nextDerivative, sources: sources)
             preparations.append(ImageNodeRenderPlanPreparation(
                 node: node,
                 derivative: nextDerivative,
@@ -2076,7 +2105,9 @@ extension ImageNode: ImagePromise {
         return (route.input, route.groups.reversed().flatMap { $0 })
     }
 
-    private var monitoringIdentifier: String { "ImageNode.\(nodeFingerprint)" }
+    private func monitoringIdentifier(sources: ImageNodeSourcePreparation) -> String {
+        "ImageNode.\(nodeFingerprint(sources: sources))"
+    }
 
     var resolvedCachePolicy: ImageCachePolicy {
         switch storage {
@@ -2274,20 +2305,25 @@ extension ImageNode: ImagePromise {
         ["filters", inputFingerprint, filters.chainRecipe.fingerprint].joined(separator: "|")
     }
 
-    var nodeFingerprint: String {
+    var nodeFingerprint: String { nodeFingerprint(sources: nil) }
+
+    func nodeFingerprint(sources: ImageNodeSourcePreparation?) -> String {
+        func fingerprint(_ source: ImageSource) -> String {
+            sources?.fingerprint(for: source) ?? source.resolutionFingerprint
+        }
         switch storage {
         case .source(let source):
-            return "source|\(source.resolutionFingerprint)"
+            return "source|\(fingerprint(source))"
         case .filters:
             let route = groupedFilterRoute()
             var components = Array(repeating: "filters", count: route.groups.count)
-            components.append(route.input.nodeFingerprint)
+            components.append(route.input.nodeFingerprint(sources: sources))
             components.append(contentsOf: route.groups.reversed().map { $0.chainRecipe.fingerprint })
             return components.joined(separator: "|")
         case .kernel(let input, let descriptor, let filter):
             return [
                 "kernel",
-                input.nodeFingerprint,
+                input.nodeFingerprint(sources: sources),
                 descriptor.fingerprint,
                 filter.recipeDescriptor.fingerprint
             ].joined(separator: "|")
@@ -2295,15 +2331,15 @@ extension ImageNode: ImagePromise {
             let planning = recipe.planningDescriptor(for: mode)
             return [
                 "edit",
-                input.nodeFingerprint,
+                input.nodeFingerprint(sources: sources),
                 "mode=\(mode.rawValue)",
                 planning.fingerprint
             ].joined(separator: "|")
         case .transition(let recipe):
             return [
                 "transition",
-                recipe.from.resolutionFingerprint,
-                recipe.to.resolutionFingerprint,
+                fingerprint(recipe.from),
+                fingerprint(recipe.to),
                 recipe.kernel.fingerprint,
                 "progress=\(String(format: "%.6f", locale: Locale(identifier: "en_US_POSIX"), recipe.progress))",
                 recipe.derivative.fingerprint,
@@ -2311,14 +2347,14 @@ extension ImageNode: ImagePromise {
         case .layerComposite(let recipe):
             return [
                 "layerComposite",
-                recipe.background.resolutionFingerprint,
-                recipe.layers.map { $0.content.resolutionFingerprint + "|" + $0.fingerprint }.joined(separator: "||"),
+                fingerprint(recipe.background),
+                recipe.layers.map { fingerprint($0.content) + "|" + $0.fingerprint }.joined(separator: "||"),
                 recipe.fingerprint,
             ].joined(separator: "|")
         case .cachePolicy(let input, let policy):
-            return "\(input.nodeFingerprint)|cacheOverride=\(policy.rawValue)"
+            return "\(input.nodeFingerprint(sources: sources))|cacheOverride=\(policy.rawValue)"
         case .samplerDescriptor(let input, let descriptor):
-            return "\(input.nodeFingerprint)|samplerOverride=\(descriptor.fingerprint)"
+            return "\(input.nodeFingerprint(sources: sources))|samplerOverride=\(descriptor.fingerprint)"
         }
     }
 
@@ -2337,13 +2373,14 @@ extension ImageNode: ImagePromise {
         }
     }
 
-    private func prepareAttachmentRoute(profile: RenderProfile) throws -> PreparedImageNodeAttachmentRoute? {
+    private func prepareAttachmentRoute(profile: RenderProfile, sources: ImageNodeSourcePreparation = ImageNodeSourcePreparation()) throws -> PreparedImageNodeAttachmentRoute? {
         guard let specification = resolvedAttachmentRouteSpecification() else { return nil }
         let inputExecution = try specification.input.prepareExecution(
             profile: profile,
             derivative: profile.defaultDerivativeSpec,
             executionIdentifier: "ImageNode.PreparedAttachment",
-            samplerDescriptorOverride: specification.samplerDescriptor
+            samplerDescriptorOverride: specification.samplerDescriptor,
+            sources: sources
         )
         return PreparedImageNodeAttachmentRoute(
             inputExecution: inputExecution,

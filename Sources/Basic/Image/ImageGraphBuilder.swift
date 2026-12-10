@@ -10,13 +10,15 @@ import Foundation
 final class ImageGraphBuilder {
     private let profile: RenderProfile
     private let derivative: ImageDerivativeSpec
+    private let sources: ImageNodeSourcePreparation?
     private var nodes: [ImageGraphNode] = []
     private var edges: [ImageGraphEdge] = []
     private var nextID: Int = 0
 
-    init(profile: RenderProfile, derivative: ImageDerivativeSpec) {
+    init(profile: RenderProfile, derivative: ImageDerivativeSpec, sources: ImageNodeSourcePreparation? = nil) {
         self.profile = profile
         self.derivative = derivative
+        self.sources = sources
     }
 
     func build(from node: ImageNode) throws -> ImageGraph {
@@ -80,7 +82,7 @@ final class ImageGraphBuilder {
                     sourceKind: try node.resolvedPrimarySource().kindName,
                     filterCount: planning.filterCount,
                     fingerprint: [
-                        "input=\(input.resolutionFingerprint(profile: profile, derivative: derivative))",
+                        "input=\(input.resolutionFingerprint(profile: profile, derivative: derivative, sources: sources))",
                         planning.fingerprint
                     ].joined(separator: "|")
                 )
@@ -101,8 +103,8 @@ final class ImageGraphBuilder {
                     sourceKind: recipe.from.kindName,
                     filterCount: 1,
                     fingerprint: [
-                        recipe.from.resolutionFingerprint,
-                        recipe.to.resolutionFingerprint,
+                        sources?.fingerprint(for: recipe.from) ?? recipe.from.resolutionFingerprint,
+                        sources?.fingerprint(for: recipe.to) ?? recipe.to.resolutionFingerprint,
                         recipe.kernel.fingerprint,
                         "progress=\(recipe.progress)"
                     ].joined(separator: "|")
@@ -140,7 +142,7 @@ final class ImageGraphBuilder {
                     samplerDescriptor: node.resolvedSamplerDescriptor,
                     sourceKind: try node.resolvedPrimarySource().kindName,
                     filterCount: 0,
-                    fingerprint: node.resolutionFingerprint(profile: profile, derivative: derivative)
+                    fingerprint: node.resolutionFingerprint(profile: profile, derivative: derivative, sources: sources)
                 )
             )
             edges.append(ImageGraphEdge(from: inputID, to: nodeID))
@@ -174,7 +176,7 @@ final class ImageGraphBuilder {
     private func appendFilterNodes(_ node: ImageNode) throws -> ImageGraphNodeID {
         let route = node.groupedFilterRoute()
         var inputID = try append(route.input)
-        var inputFingerprint = ImageGraphFingerprint(route.input.nodeFingerprint)
+        var inputFingerprint = ImageGraphFingerprint(route.input.nodeFingerprint(sources: sources))
         let cachePolicy = route.input.resolvedCachePolicy
         let sourceKind = try route.input.resolvedPrimarySource().kindName
         let resolutionSuffix = ImageGraphFingerprint(" || " + [
