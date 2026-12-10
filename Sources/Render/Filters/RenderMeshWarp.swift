@@ -20,6 +20,7 @@ public struct RenderMeshWarp: RenderProtocol {
     public let rows: Int
     public let columns: Int
     public let controlPoints: [FreePoint2D]
+    public let kernelConfigurationIdentity: String?
 
     public var modifier: ModifierEnum {
         .render(vertex: "meshWarpVertex", fragment: "meshWarpFragment")
@@ -65,6 +66,14 @@ public struct RenderMeshWarp: RenderProtocol {
             self.rows = rows
             self.columns = columns
             self.controlPoints = controlPoints
+            var hasher = ImageContentHasher()
+            hasher.combine(littleEndian: UInt64(rows))
+            hasher.combine(littleEndian: UInt64(columns))
+            for point in controlPoints {
+                hasher.combine(littleEndian: UInt64(point.x.bitPattern))
+                hasher.combine(littleEndian: UInt64(point.y.bitPattern))
+            }
+            self.kernelConfigurationIdentity = "meshWarp=\(String(hasher.value, radix: 16))"
             return
         }
         throw HarbethError.renderPrimitiveValidationFailed(

@@ -10,7 +10,8 @@ struct FilterAlphaPlan {
         var result: [C7FilterProtocol] = []
         result.reserveCapacity(filters.count + 1)
         for filter in filters {
-            let contract = filter.kernelOutputContract
+            let alphaBehavior = filter.defaultAlphaBehavior
+            let contract = filter.resolvedOutputContract(alphaBehavior: alphaBehavior)
             let expected = contract.inputAlphaExpectation == .preserveInput
                 ? filter.kernelPixelContract.inputAlphaExpectation : contract.inputAlphaExpectation
             if expected == .premultiplied && current == .nonPremultiplied {
@@ -20,15 +21,45 @@ struct FilterAlphaPlan {
             }
             result.append(filter)
             let declared = contract.alpha == .preserveInput ? filter.kernelPixelContract.outputAlpha : contract.alpha
-            if declared == .preserveInput && filter.defaultAlphaBehavior == .modifiesAlpha && current == .alphaIsOne {
+            if declared == .preserveInput && alphaBehavior == .modifiesAlpha && current == .alphaIsOne {
                 // 原始RGBA矩阵不改变关联域，但改变覆盖后不能继续宣称不透明。
                 current = .premultiplied
             } else {
-                current = declared.expectedAlphaType ?? filter.defaultAlphaBehavior.renderAlphaContract.expectedAlphaType ?? current
+                current = declared.expectedAlphaType ?? current
             }
         }
         self.filters = result
         self.outputType = current
+    }
+}
+
+extension C7FilterProtocol {
+    var resolvedOutputContract: RenderOutputContract {
+        resolvedOutputContract(alphaBehavior: defaultAlphaBehavior)
+    }
+
+    func resolvedOutputContract(alphaBehavior: KernelAlphaBehavior) -> RenderOutputContract {
+        let declared: RenderOutputContract
+        if let render = self as? RenderProtocol, case .render = render.resolvedModifierDescription {
+            declared = render.renderOutputContract
+        } else {
+            declared = kernelOutputContract
+        }
+        let alpha = alphaBehavior.renderAlphaContract
+        guard alpha != .preserveInput, alpha != declared.alpha else { return declared }
+        return RenderOutputContract(
+            inputAlphaExpectation: declared.inputAlphaExpectation,
+            alpha: alpha,
+            colorSpace: declared.colorSpace,
+            pixelFormat: declared.pixelFormat,
+            additionalAttachments: declared.secondaryAttachments,
+            colorTransferPolicy: declared.colorTransferPolicy,
+            toneMappingPolicy: declared.toneMappingPolicy,
+            pixelFormatFallbackPolicy: declared.pixelFormatFallbackPolicy,
+            quantization: declared.quantization,
+            allowsLossyConversion: declared.allowsLossyConversion,
+            preservesOrientation: declared.preservesOrientation
+        )
     }
 }
 

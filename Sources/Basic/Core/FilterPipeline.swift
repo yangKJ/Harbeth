@@ -77,7 +77,7 @@ public extension C7FilterPipelineProtocol {
     }
 
     var kernelOutputContract: RenderOutputContract {
-        makeFinalFilter(otherInputTextures: nil)?.kernelOutputContract ?? .preserveInput
+        makeFinalFilter(otherInputTextures: nil)?.resolvedOutputContract ?? .preserveInput
     }
 }
 
@@ -168,7 +168,7 @@ enum FilterPipelineExecutor {
         case .compute, .blit, .mps, .metalCommand:
             usage = filter.destinationTextureContract.usage
         }
-        let pixelFormat = filter.kernelOutputContract.primaryAttachment.pixelFormat.metalPixelFormat
+        let pixelFormat = filter.resolvedOutputContract.primaryAttachment.pixelFormat.metalPixelFormat
             ?? source.pixelFormat
         var options: [TextureLoader.Option: Any] = [
             .texturePixelFormat: pixelFormat,

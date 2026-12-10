@@ -185,7 +185,7 @@ extension RenderProtocol {
             primitiveTopology: renderPrimitiveTopology
         )
         let parameterBindings = kernelParameterBindings(inputSize: inputSize)
-        let outputContract = renderOutputContract
+        let outputContract = resolvedOutputContract
         let resolvedRenderPass = renderPass ?? RenderPassContract(
             colorAttachments: outputContract.attachments.map {
                 ColorAttachmentContract(

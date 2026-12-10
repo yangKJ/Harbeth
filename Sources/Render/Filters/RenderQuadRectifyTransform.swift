@@ -28,6 +28,10 @@ public struct RenderQuadRectifyTransform: RenderProtocol, SamplerAdaptableFilter
         .shaderDefined
     }
 
+    public var kernelConfigurationIdentity: String? {
+        "quad=\(sourceQuad.configurationIdentity)|sampling=\(samplingMode.rawValue)|edge=\(edgeMode.rawValue)|scale=\(outputScale.bitPattern)"
+    }
+
     public init(sourceQuad: RenderQuadTransform.Quad,
                 samplingMode: SpatialSamplingMode = .adaptive,
                 edgeMode: SpatialEdgeMode = .transparent,

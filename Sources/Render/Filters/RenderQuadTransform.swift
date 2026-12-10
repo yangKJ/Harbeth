@@ -34,6 +34,12 @@ public struct RenderQuadTransform: RenderProtocol, SamplerAdaptableFilter {
             self.bottomLeft = bottomLeft
             self.bottomRight = bottomRight
         }
+
+        var configurationIdentity: String {
+            [topLeft, topRight, bottomLeft, bottomRight].map {
+                "\($0.x.bitPattern),\($0.y.bitPattern)"
+            }.joined(separator: ",")
+        }
     }
 
     public var quad: Quad
@@ -60,6 +66,20 @@ public struct RenderQuadTransform: RenderProtocol, SamplerAdaptableFilter {
 
     public var renderSamplerConsumption: RenderSamplerConsumption {
         .shaderDefined
+    }
+
+    public var kernelConfigurationIdentity: String? {
+        let sampling = "sampling=\(samplingMode.rawValue)|edge=\(edgeMode.rawValue)"
+        if let regionMapping {
+            let source = regionMapping.source
+            let output = regionMapping.output
+            let size = regionMapping.size
+            let rects = [source.origin.x, source.origin.y, source.width, source.height,
+                         output.origin.x, output.origin.y, output.width, output.height, size.width, size.height]
+                .map { String(Double($0).bitPattern) }.joined(separator: ",")
+            return "\(sampling)|region=\(rects)|inverse=\(regionMapping.inverse.renderGeometryConfigurationIdentity)"
+        }
+        return "\(sampling)|quad=\(quad.configurationIdentity)|viewport=\(viewportMode.rawValue)|pixelAligned=\(alignsViewportToPixels)"
     }
 
     public init(quad: Quad = .identity,
@@ -156,6 +176,14 @@ public struct RenderQuadTransform: RenderProtocol, SamplerAdaptableFilter {
             length: MemoryLayout<RenderQuadTransformFragmentUniforms>.stride,
             options: []
         )
+    }
+}
+
+extension simd_float3x3 {
+    var renderGeometryConfigurationIdentity: String {
+        [columns.0, columns.1, columns.2].map {
+            "\($0.x.bitPattern),\($0.y.bitPattern),\($0.z.bitPattern)"
+        }.joined(separator: ",")
     }
 }
 

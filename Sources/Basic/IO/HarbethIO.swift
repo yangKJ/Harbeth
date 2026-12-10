@@ -717,7 +717,7 @@ extension HarbethIO {
     }
 
     private func declaredOutputPixelFormat(for filter: C7FilterProtocol) -> MTLPixelFormat? {
-        filter.kernelOutputContract.primaryAttachment.pixelFormat.metalPixelFormat
+        filter.resolvedOutputContract.primaryAttachment.pixelFormat.metalPixelFormat
     }
 
     private func outputTextureStorageMode(for filter: C7FilterProtocol) -> MTLStorageMode? {
@@ -812,11 +812,10 @@ extension HarbethIO {
         guard renderProfile.enablesDoubleBuffer, filters.count >= minimumFilterCount,
               program.plan.containsBoundary == false,
               filters.contains(where: { $0 is C7MetalCommandEncodingProtocol }) == false,
-              filters.allSatisfy({
-                  $0.destinationTextureContract == FilterDestinationTextureContract()
-                      && $0.kernelOutputContract == RenderOutputContract(
-                          inputAlphaExpectation: $0.kernelOutputContract.inputAlphaExpectation,
-                          alpha: $0.kernelOutputContract.alpha)
+              filters.allSatisfy({ filter in
+                  let contract = filter.resolvedOutputContract
+                  return filter.destinationTextureContract == FilterDestinationTextureContract()
+                      && contract == RenderOutputContract(inputAlphaExpectation: contract.inputAlphaExpectation, alpha: contract.alpha)
               }),
               program.steps.dropLast().allSatisfy({ $0.lifecycleAction.isTransient }) else {
             return false

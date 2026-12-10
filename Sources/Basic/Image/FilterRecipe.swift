@@ -225,7 +225,7 @@ extension C7FilterProtocol {
             computeKernelLibrarySource.fingerprint,
             "constants=\(constants.isEmpty ? "none" : constants)",
             destinationTextureContract.fingerprint,
-            kernelOutputContract.fingerprint,
+            resolvedOutputContract.fingerprint,
             "capabilities=\(capabilities)",
             "configuration=\(kernelConfigurationIdentity ?? "none")",
             "pixel=\(kernelPixelContract.fingerprint)"

@@ -31,6 +31,11 @@ public struct RenderLayerComposite: RenderProtocol {
     public var destinationTextureContract: FilterDestinationTextureContract {
         FilterDestinationTextureContract(aliasingPolicy: .inPlaceAllowed)
     }
+    public var kernelConfigurationIdentity: String? {
+        let rect = normalizedFrame
+        let fields = [rect.minX, rect.minY, rect.width, rect.height].map { String(Double($0).bitPattern) }
+        return "frame=\(fields.joined(separator: ","))"
+    }
     public var renderOutputContract: RenderOutputContract {
         RenderOutputContract(inputAlphaExpectation: .premultiplied, alpha: .premultiplied)
     }

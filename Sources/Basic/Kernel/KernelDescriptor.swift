@@ -620,31 +620,19 @@ extension C7FilterProtocol {
         }
 
         let alphaBehavior = defaultAlphaBehavior
-        let outputContract: RenderOutputContract
+        let outputContract = effectiveFilter.resolvedOutputContract(alphaBehavior: alphaBehavior)
         let renderPassContract: RenderPassContract?
         if case .render = modifier {
             let fallbackSize = inputSize ?? outputSize ?? C7Size(width: 1, height: 1)
             let renderFilter = effectiveFilter as? RenderProtocol
             let usesCustomVertexLayout = renderFilter?.renderVertexStride != 4
                 || renderFilter?.setupVertices(inputSize: fallbackSize) != nil
-            let declaredContract = renderFilter?.renderOutputContract ?? .preserveInput
-            outputContract = RenderOutputContract(
-                inputAlphaExpectation: declaredContract.inputAlphaExpectation,
-                alpha: alphaBehavior.renderAlphaContract == .preserveInput ? declaredContract.alpha : alphaBehavior.renderAlphaContract,
-                colorSpace: declaredContract.colorSpace,
-                pixelFormat: declaredContract.pixelFormat,
-                additionalAttachments: declaredContract.secondaryAttachments,
-                colorTransferPolicy: declaredContract.colorTransferPolicy,
-                pixelFormatFallbackPolicy: declaredContract.pixelFormatFallbackPolicy,
-                allowsLossyConversion: declaredContract.allowsLossyConversion,
-                preservesOrientation: declaredContract.preservesOrientation
-            )
             renderPassContract = RenderPassContract(
                 colorAttachments: outputContract.attachments.map {
                     ColorAttachmentContract(
                         index: $0.index,
                         pixelFormat: $0.pixelFormat.metalPixelFormat,
-                        loadBehavior: renderFilter?.renderPreloadsSourceTexture == true ? .load : .clear,
+                        loadBehavior: renderFilter?.renderPreloadsSourceTexture == true && $0.index == 0 ? .load : .clear,
                         storeBehavior: (renderFilter?.renderRasterSampleCount ?? 1) > 1 ? .multisampleResolve : .store
                     )
                 },
@@ -653,20 +641,6 @@ extension C7FilterProtocol {
                 blendMode: renderFilter?.renderBlendMode ?? .disabled
             )
         } else {
-            let declaredContract = effectiveFilter.kernelOutputContract
-            outputContract = RenderOutputContract(
-                inputAlphaExpectation: declaredContract.inputAlphaExpectation,
-                alpha: alphaBehavior.renderAlphaContract == .preserveInput ? declaredContract.alpha : alphaBehavior.renderAlphaContract,
-                colorSpace: declaredContract.colorSpace,
-                pixelFormat: declaredContract.pixelFormat,
-                additionalAttachments: declaredContract.secondaryAttachments,
-                colorTransferPolicy: declaredContract.colorTransferPolicy,
-                toneMappingPolicy: declaredContract.toneMappingPolicy,
-                pixelFormatFallbackPolicy: declaredContract.pixelFormatFallbackPolicy,
-                quantization: declaredContract.quantization,
-                allowsLossyConversion: declaredContract.allowsLossyConversion,
-                preservesOrientation: declaredContract.preservesOrientation
-            )
             renderPassContract = nil
         }
         let outputDescriptor = KernelOutputDescriptor(

@@ -19,6 +19,7 @@ public struct RenderVectorMask: RenderProtocol {
     public let points: [FreePoint2D]
     public let rasterSampleCount: Int
     private let triangleVertices: [FreePoint2D]
+    public let kernelConfigurationIdentity: String?
 
     public var modifier: ModifierEnum {
         .render(vertex: "renderVectorMaskVertex", fragment: "renderVectorMaskFragment")
@@ -52,6 +53,13 @@ public struct RenderVectorMask: RenderProtocol {
         self.points = normalizedPoints
         self.rasterSampleCount = rasterSampleCount
         self.triangleVertices = triangles
+        var hasher = ImageContentHasher()
+        for point in normalizedPoints {
+            hasher.combine(littleEndian: UInt64(point.x.bitPattern))
+            hasher.combine(littleEndian: UInt64(point.y.bitPattern))
+        }
+        hasher.combine(littleEndian: UInt64(rasterSampleCount))
+        self.kernelConfigurationIdentity = "vectorMask=\(String(hasher.value, radix: 16))"
     }
 
     public init(points: [CGPoint], rasterSampleCount: Int = 4) throws {

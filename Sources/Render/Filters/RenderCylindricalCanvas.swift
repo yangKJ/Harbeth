@@ -51,6 +51,12 @@ public struct RenderCylindricalCanvas: RenderProtocol {
         self.edgeFeatherFraction = min(max(edgeFeatherFraction, 0), 0.5)
     }
 
+    public var kernelConfigurationIdentity: String? {
+        ["matrix=\(canvasToProjected.renderGeometryConfigurationIdentity)", "focalLength=\(focalLength.bitPattern)",
+         "principal=\(principalPoint.x.bitPattern),\(principalPoint.y.bitPattern)",
+         "size=\(outputSize.width)x\(outputSize.height)", "feather=\(edgeFeatherFraction.bitPattern)"].joined(separator: "|")
+    }
+
     public func resize(input size: C7Size) -> C7Size {
         outputSize
     }
