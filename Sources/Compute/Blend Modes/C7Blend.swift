@@ -97,7 +97,8 @@ public struct C7Blend: C7FilterProtocol, BlitProtocol {
     }
 
     private var blendTexture: MTLTexture?
-    private var blendType: C7Blend.BlendType
+    /// 将混合模式与当前是否旁路分开，配方可以在未绑定纹理时保存模式。
+    public private(set) var blendType: C7Blend.BlendType
     
     public init(with type: C7Blend.BlendType, image: C7Image, intensity: Float = 1.0) {
         let overTexture = image.cgImage?.c7.toTexture()

@@ -8,6 +8,12 @@ Harbeth 的公开变更按时间倒序记录，格式遵循 [Keep a Changelog](h
 
 > Target: Harbeth 3.0.0. This is a breaking upgrade from 2.x; read the [3.0 migration guide](docs/MIGRATION_3_CN.md) before adopting it.
 
+### 2026-12-10
+
+#### Added
+
+- `C7Blend.blendType` 可读取当前配置的混合模式，方便在纹理尚未绑定或强度为零时保存混合配方。
+
 ### 2026-12-08
 
 #### Added
