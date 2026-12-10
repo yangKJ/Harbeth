@@ -724,39 +724,11 @@ extension HarbethIO where Dest == MTLTexture {
         // 两张输出均在首个阶段编码前绑定生命周期，覆盖前缀失败后由宿主继续提交的路径。
         leaseA.retainUntilCompleted(by: commandBuffer)
         leaseB.retainUntilCompleted(by: commandBuffer)
-        var currentInput = input
-        var currentOutput = leaseA.texture
-
+        let finalTexture: MTLTexture
         do {
-            for (index, filter) in filters.enumerated() {
-                if let filter = filter as? C7FilterPipelineProtocol {
-                    currentInput = try FilterPipelineExecutor.apply(
-                        filter: filter,
-                        source: currentInput,
-                        destination: currentOutput,
-                        commandBuffer: commandBuffer
-                    )
-                    if index < filters.count - 1 {
-                        currentOutput = currentOutput === leaseA.texture ? leaseB.texture : leaseA.texture
-                    }
-                    continue
-                }
-                let preparedInput = try filter.combinationBegin(
-                    for: commandBuffer,
-                    source: currentInput,
-                    dest: currentOutput
-                )
-                let outputTexture = try filter.apply(
-                    form: preparedInput,
-                    to: currentOutput,
-                    for: commandBuffer,
-                    complete: nil
-                )
-                currentInput = try filter.combinationAfter(for: commandBuffer, input: outputTexture, source: currentInput)
-                if index < filters.count - 1 {
-                    currentOutput = currentOutput === leaseA.texture ? leaseB.texture : leaseA.texture
-                }
-            }
+            finalTexture = try encodeDoubleBufferedFilters(
+                filters, input: input, first: leaseA.texture, second: leaseB.texture, commandBuffer: commandBuffer
+            )
         } catch {
             leaseA.release()
             leaseB.release()
@@ -764,9 +736,9 @@ extension HarbethIO where Dest == MTLTexture {
         }
 
         let finalLease: TextureLease?
-        if currentInput === leaseA.texture {
+        if finalTexture === leaseA.texture {
             finalLease = leaseA
-        } else if currentInput === leaseB.texture {
+        } else if finalTexture === leaseB.texture {
             finalLease = leaseB
         } else {
             finalLease = nil
@@ -776,6 +748,6 @@ extension HarbethIO where Dest == MTLTexture {
             lease !== finalLease
         }
 
-        return (ManagedTextureResult(texture: currentInput, lease: finalLease), intermediateLeases)
+        return (ManagedTextureResult(texture: finalTexture, lease: finalLease), intermediateLeases)
     }
 }

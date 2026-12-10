@@ -38,6 +38,36 @@ final class HarbethIOAsyncTests: XCTestCase {
         XCTAssertEqual(output.pixelFormat, .rgba16Float)
     }
 
+    func testRawAndManagedTextureIOPreserveCombinationHookOrderAndSourceIdentity() throws {
+        try XCTSkipIf(MTLCreateSystemDefaultDevice() == nil, "当前环境没有 Metal 设备。")
+        let input = try makeTexture(width: 4, height: 4, pixel: [80, 100, 120, 255])
+        for profile in [RenderProfile.interactiveLatency, .stablePreview] {
+            for managed in [false, true] {
+                let filter = HookRecordingBlitFilter()
+                let io = HarbethIO(element: input, filters: [filter, filter, filter]).configured(for: profile)
+                let output: MTLTexture
+                if managed {
+                    let result = try io.renderManagedTexture()
+                    output = result.texture
+                    XCTAssertTrue(result.lease?.texture === output)
+                    result.lease?.release()
+                } else {
+                    output = try io.output()
+                }
+                XCTAssertEqual(filter.events, Array(repeating: ["begin", "encode", "after"], count: 3).flatMap { $0 })
+                guard filter.destinations.count == 3 else { return XCTFail("应编码三个阶段") }
+                let secondOutput = filter.destinations[1]
+                XCTAssertEqual(filter.sources, [ObjectIdentifier(input), ObjectIdentifier(input), secondOutput])
+                XCTAssertEqual(ObjectIdentifier(output), secondOutput)
+                XCTAssertFalse(filter.destinations.contains(ObjectIdentifier(input)))
+                if profile == .stablePreview {
+                    XCTAssertEqual(Set(filter.destinations).count, 2)
+                    XCTAssertEqual(filter.destinations.first, filter.destinations.last)
+                }
+            }
+        }
+    }
+
     func testRenderProfileDrivesExecutionPolicies() {
         let base = HarbethIO(element: "seed", filters: [])
 
@@ -740,6 +770,32 @@ private final class HarbethIOCallbackState: @unchecked Sendable {
 }
 
 private struct UnsupportedHarbethIOInput: Equatable, Sendable {}
+
+private final class HookRecordingBlitFilter: BlitProtocol {
+    var events: [String] = []
+    var sources: [ObjectIdentifier] = []
+    var destinations: [ObjectIdentifier] = []
+    var modifier: ModifierEnum { .blit }
+    var parameterDescription: [String: Any] { [:] }
+
+    func combinationBegin(for buffer: MTLCommandBuffer, source: MTLTexture, dest: MTLTexture) throws -> MTLTexture {
+        events.append("begin")
+        sources.append(ObjectIdentifier(source))
+        destinations.append(ObjectIdentifier(dest))
+        return source
+    }
+
+    func encode(commandBuffer: MTLCommandBuffer, textures: [MTLTexture]) throws -> MTLTexture {
+        events.append("encode")
+        return textures[0]
+    }
+
+    func combinationAfter(for buffer: MTLCommandBuffer, input: MTLTexture, source: MTLTexture) throws -> MTLTexture {
+        events.append("after")
+        XCTAssertFalse(input === source)
+        return sources.count == 2 ? input : source
+    }
+}
 
 private struct HarbethIOC7ImageDisplayP3RenderFilter: RenderProtocol {
     var modifier: ModifierEnum {

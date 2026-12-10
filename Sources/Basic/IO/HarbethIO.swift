@@ -736,20 +736,7 @@ extension HarbethIO {
         let destTexture = try createDestTexture(with: texture, filter: filter)
         let allocatedDestination = destTexture === texture ? nil : destTexture
         do {
-            try validateDestinationAliasing(for: filter, source: texture, destination: destTexture)
-            if let pipelineFilter = filter as? C7FilterPipelineProtocol {
-                let output = try FilterPipelineExecutor.apply(
-                    filter: pipelineFilter,
-                    source: texture,
-                    destination: destTexture,
-                    commandBuffer: buffer
-                )
-                return RawTextureStage(texture: output, allocatedDestination: allocatedDestination)
-            }
-            let inputTexture = try filter.combinationBegin(for: buffer, source: texture, dest: destTexture)
-            try validateDestinationAliasing(for: filter, source: inputTexture, destination: destTexture)
-            let outputTexture = try filter.apply(form: inputTexture, to: destTexture, for: buffer, complete: nil)
-            let output = try filter.combinationAfter(for: buffer, input: outputTexture, source: texture)
+            let output = try encodeFilter(input: texture, filter: filter, destination: destTexture, for: buffer)
             return RawTextureStage(texture: output, allocatedDestination: allocatedDestination)
         } catch {
             recycleRawTextures(allocatedDestination.map { [$0] } ?? [])
@@ -763,25 +750,38 @@ extension HarbethIO {
         destLease?.retainUntilCompleted(by: buffer)
         let destTexture = destLease?.texture ?? texture
         do {
-            try validateDestinationAliasing(for: filter, source: texture, destination: destTexture)
-            if let pipelineFilter = filter as? C7FilterPipelineProtocol {
-                let finalTexture = try FilterPipelineExecutor.apply(
-                    filter: pipelineFilter,
-                    source: texture,
-                    destination: destTexture,
-                    commandBuffer: buffer
-                )
-                return ManagedTextureResult(texture: finalTexture, lease: destLease)
-            }
-            let inputTexture = try filter.combinationBegin(for: buffer, source: texture, dest: destTexture)
-            try validateDestinationAliasing(for: filter, source: inputTexture, destination: destTexture)
-            let outputTexture = try filter.apply(form: inputTexture, to: destTexture, for: buffer, complete: nil)
-            let finalTexture = try filter.combinationAfter(for: buffer, input: outputTexture, source: texture)
+            let finalTexture = try encodeFilter(input: texture, filter: filter, destination: destTexture, for: buffer)
             return ManagedTextureResult(texture: finalTexture, lease: destLease)
         } catch {
             destLease?.release()
             throw error
         }
+    }
+
+    private func encodeFilter(
+        input texture: MTLTexture,
+        filter: C7FilterProtocol,
+        destination destTexture: MTLTexture,
+        for buffer: MTLCommandBuffer,
+        validatesAliasing: Bool = true
+    ) throws -> MTLTexture {
+        if validatesAliasing {
+            try validateDestinationAliasing(for: filter, source: texture, destination: destTexture)
+        }
+        if let pipelineFilter = filter as? C7FilterPipelineProtocol {
+            return try FilterPipelineExecutor.apply(
+                filter: pipelineFilter,
+                source: texture,
+                destination: destTexture,
+                commandBuffer: buffer
+            )
+        }
+        let inputTexture = try filter.combinationBegin(for: buffer, source: texture, dest: destTexture)
+        if validatesAliasing {
+            try validateDestinationAliasing(for: filter, source: inputTexture, destination: destTexture)
+        }
+        let outputTexture = try filter.apply(form: inputTexture, to: destTexture, for: buffer, complete: nil)
+        return try filter.combinationAfter(for: buffer, input: outputTexture, source: texture)
     }
 
     func singleBuffer(input: MTLTexture, program: RenderExecutionProgram, commandBuffer: MTLCommandBuffer) throws -> RawTextureRendering {
@@ -832,6 +832,27 @@ extension HarbethIO {
         return true
     }
 
+    func encodeDoubleBufferedFilters(
+        _ filters: [C7FilterProtocol],
+        input: MTLTexture,
+        first: MTLTexture,
+        second: MTLTexture,
+        commandBuffer: MTLCommandBuffer
+    ) throws -> MTLTexture {
+        var current = input
+        for (index, filter) in filters.enumerated() {
+            // 双缓冲沿用入选计划的别名策略；目标按阶段交替，输入取上一步的实际返回值。
+            current = try encodeFilter(
+                input: current,
+                filter: filter,
+                destination: index.isMultiple(of: 2) ? first : second,
+                for: commandBuffer,
+                validatesAliasing: false
+            )
+        }
+        return current
+    }
+
     /// Use double buffer technology to handle filter chains.
     func doubleBuffering(input: MTLTexture, program: RenderExecutionProgram, commandBuffer: MTLCommandBuffer) throws -> RawTextureRendering {
         let filters = program.filters
@@ -875,43 +896,15 @@ extension HarbethIO {
             recycleRawTextures([textureA])
             throw error
         }
-        var currentInput = input
-        var currentOutput = textureA
+        let finalTexture: MTLTexture
         do {
-            for (index, filter) in filters.enumerated() {
-                if let filter = filter as? C7FilterPipelineProtocol {
-                    currentInput = try FilterPipelineExecutor.apply(
-                        filter: filter,
-                        source: currentInput,
-                        destination: currentOutput,
-                        commandBuffer: commandBuffer
-                    )
-                    if index < filters.count - 1 {
-                        currentOutput = currentOutput === textureA ? textureB : textureA
-                    }
-                    continue
-                }
-                let preparedInput = try filter.combinationBegin(
-                    for: commandBuffer,
-                    source: currentInput,
-                    dest: currentOutput
-                )
-                let outputTexture = try filter.apply(
-                    form: preparedInput,
-                    to: currentOutput,
-                    for: commandBuffer,
-                    complete: nil
-                )
-                currentInput = try filter.combinationAfter(for: commandBuffer, input: outputTexture, source: currentInput)
-                if index < filters.count - 1 {
-                    currentOutput = currentOutput === textureA ? textureB : textureA
-                }
-            }
+            finalTexture = try encodeDoubleBufferedFilters(
+                filters, input: input, first: textureA, second: textureB, commandBuffer: commandBuffer
+            )
         } catch {
             recycleRawTextures([textureA, textureB])
             throw error
         }
-        let finalTexture = currentInput
         let allocatedTextures = [textureA, textureB]
         return RawTextureRendering(
             output: finalTexture,

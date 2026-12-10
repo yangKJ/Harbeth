@@ -295,6 +295,31 @@ final class ImageGraphOptimizerTests: XCTestCase {
                                            .init(from: otherSource.id, to: second.id, label: "alternate")])
     }
 
+    func testCollapsingWrapperDeduplicatesOnlyIdenticallyLabeledEdges() {
+        let source = makeNode(0, kind: .source)
+        let wrapper = makeNode(10, kind: .samplerDescriptor)
+        let second = makeNode(20, kind: .filters)
+        let graph = ImageGraph(
+            nodes: [source, wrapper, second],
+            edges: [
+                .init(from: source.id, to: wrapper.id, label: "chain"),
+                .init(from: wrapper.id, to: second.id, label: "chain"),
+                .init(from: source.id, to: second.id, label: "chain"),
+                .init(from: wrapper.id, to: second.id, label: "mask")
+            ],
+            rootNodeID: second.id,
+            profile: .stablePreview,
+            derivative: RenderProfile.stablePreview.defaultDerivativeSpec
+        )
+
+        let result = ImageGraphOptimizer.optimize(graph)
+
+        XCTAssertEqual(result.decisions, ["collapseRedundantSamplerWrapper"])
+        XCTAssertEqual(result.graph.edges, [.init(from: source.id, to: second.id, label: "chain"),
+                                           .init(from: source.id, to: second.id, label: "mask")])
+        XCTAssertEqual(result.graph.rootNodeID, second.id)
+    }
+
     private func makeNode(_ id: Int, kind: ImageGraphNodeKind) -> ImageGraphNode {
         ImageGraphNode(
             id: .init(rawValue: id),

@@ -186,29 +186,10 @@ enum ImageGraphOptimizer {
         }
 
         var nodes = graph.nodes
-        var edges = graph.edges
+        var connections = Connections(graph.edges)
         var rootNodeID = graph.rootNodeID
         var decisions: [String] = []
         var nodesByID = Dictionary(nodes.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        var firstInputByNode: [ImageGraphNodeID: ImageGraphNodeID] = [:]
-        var outgoingCounts: [ImageGraphNodeID: Int] = [:]
-
-        func indexEdge(_ edge: ImageGraphEdge) {
-            if firstInputByNode[edge.to] == nil { firstInputByNode[edge.to] = edge.from }
-            outgoingCounts[edge.from, default: 0] += 1
-        }
-        edges.forEach(indexEdge)
-
-        func rewriteEdges(_ transform: (ImageGraphEdge) -> ImageGraphEdge?) {
-            firstInputByNode.removeAll(keepingCapacity: true)
-            outgoingCounts.removeAll(keepingCapacity: true)
-            // 重接时同步重建索引，保留当前边顺序与重复计数，不另做全图扫描。
-            edges = edges.compactMap { edge in
-                guard let rewritten = transform(edge) else { return nil }
-                indexEdge(rewritten)
-                return rewritten
-            }
-        }
 
         func mergeDecision(for node: ImageGraphNode) -> String? {
             switch node.kind {
@@ -235,24 +216,14 @@ enum ImageGraphOptimizer {
         var changed = true
         while changed {
             changed = false
-            for current in nodes.sorted(by: { $0.id < $1.id }) {
-                let inputNode = firstInputByNode[current.id].flatMap { nodesByID[$0] }
+            for index in nodes.indices {
+                let current = nodes[index]
+                let inputNode = connections.firstInput(of: current.id).flatMap { nodesByID[$0] }
                 if let inputNode,
                    let decision = isTransparentWrapper(current, inputNode: inputNode) {
                     nodes.removeAll(where: { $0.id == current.id })
                     nodesByID.removeValue(forKey: current.id)
-                    rewriteEdges { edge in
-                        if edge.from == inputNode.id && edge.to == current.id {
-                            return nil
-                        }
-                        if edge.to == current.id {
-                            return ImageGraphEdge(from: edge.from, to: inputNode.id, label: edge.label)
-                        }
-                        if edge.from == current.id {
-                            return ImageGraphEdge(from: inputNode.id, to: edge.to, label: edge.label)
-                        }
-                        return edge
-                    }
+                    connections.contract(from: inputNode.id, to: current.id, removing: current.id)
                     if rootNodeID == current.id {
                         rootNodeID = inputNode.id
                     }
@@ -271,7 +242,7 @@ enum ImageGraphOptimizer {
                     continue
                 }
 
-                guard outgoingCounts[inputNode.id, default: 0] == 1 else {
+                guard connections.outgoingCount(of: inputNode.id) == 1 else {
                     if decisions.contains("preserveSharedInputDependency") == false {
                         decisions.append("preserveSharedInputDependency")
                     }
@@ -296,21 +267,12 @@ enum ImageGraphOptimizer {
                     fingerprintText: ImageGraphFingerprint(parts: [inputNode.fingerprintText, ImageGraphFingerprint("||"), current.fingerprintText])
                 )
                 nodes.removeAll(where: { $0.id == inputNode.id || $0.id == current.id })
-                nodes.append(merged)
+                // 合并保留当前节点的 ID，后续仍按原 ID 顺序选择下一条规则。
+                let position = nodes.firstIndex { $0.id > current.id } ?? nodes.endIndex
+                nodes.insert(merged, at: position)
                 nodesByID.removeValue(forKey: inputNode.id)
                 nodesByID[current.id] = merged
-                rewriteEdges { edge in
-                    if edge.from == inputNode.id && edge.to == current.id {
-                        return nil
-                    }
-                    if edge.to == inputNode.id {
-                        return ImageGraphEdge(from: edge.from, to: current.id, label: edge.label)
-                    }
-                    if edge.from == inputNode.id {
-                        return ImageGraphEdge(from: current.id, to: edge.to, label: edge.label)
-                    }
-                    return edge
-                }
+                connections.contract(from: inputNode.id, to: current.id, removing: inputNode.id)
                 decisions.append(mergeDecision)
                 changed = true
                 break
@@ -323,7 +285,7 @@ enum ImageGraphOptimizer {
 
         let optimized = ImageGraph(
             nodes: nodes,
-            edges: deduplicated(edges),
+            edges: connections.uniqueEdges,
             rootNodeID: rootNodeID,
             profile: graph.profile,
             derivative: graph.derivative
@@ -331,8 +293,55 @@ enum ImageGraphOptimizer {
         return ImageGraphOptimizationResult(graph: optimized, decisions: decisions)
     }
 
-    private static func deduplicated(_ edges: [ImageGraphEdge]) -> [ImageGraphEdge] {
-        var seen = Set<ImageGraphEdge>()
-        return edges.filter { seen.insert($0).inserted }
+    /// 边的位置在重接时不变。多个输入仍以最早的位置为准，重复边只在输出时去重。
+    private struct Connections {
+        private var edges: [ImageGraphEdge?]
+        private var firstIncoming: [ImageGraphNodeID: Int] = [:]
+        private var outgoingCounts: [ImageGraphNodeID: Int] = [:]
+
+        init(_ edges: [ImageGraphEdge]) {
+            self.edges = edges
+            for (index, edge) in edges.enumerated() {
+                if firstIncoming[edge.to] == nil { firstIncoming[edge.to] = index }
+                outgoingCounts[edge.from, default: 0] += 1
+            }
+        }
+
+        func firstInput(of id: ImageGraphNodeID) -> ImageGraphNodeID? {
+            firstIncoming[id].flatMap { edges[$0]?.from }
+        }
+
+        func outgoingCount(of id: ImageGraphNodeID) -> Int { outgoingCounts[id] ?? 0 }
+
+        mutating func contract(from source: ImageGraphNodeID, to target: ImageGraphNodeID, removing node: ImageGraphNodeID) {
+            let kept = node == source ? target : source
+            var firstKept: Int?
+            for index in edges.indices {
+                guard let edge = edges[index] else { continue }
+                if edge.from == source && edge.to == target {
+                    edges[index] = nil
+                    outgoingCounts[source, default: 0] -= 1
+                    continue
+                }
+                if edge.to == node {
+                    edges[index] = ImageGraphEdge(from: edge.from, to: kept, label: edge.label)
+                } else if edge.from == node {
+                    edges[index] = ImageGraphEdge(from: kept, to: edge.to, label: edge.label)
+                    outgoingCounts[node, default: 0] -= 1
+                    outgoingCounts[kept, default: 0] += 1
+                }
+                if firstKept == nil && (edge.to == kept || edge.to == node) { firstKept = index }
+            }
+            firstIncoming[node] = nil
+            firstIncoming[kept] = firstKept
+        }
+
+        var uniqueEdges: [ImageGraphEdge] {
+            var seen = Set<ImageGraphEdge>()
+            return edges.compactMap { edge in
+                guard let edge, seen.insert(edge).inserted else { return nil }
+                return edge
+            }
+        }
     }
 }
