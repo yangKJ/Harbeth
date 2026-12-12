@@ -4,7 +4,9 @@
 //
 //  Created by Condy on 2026/6/20.
 //
+
 import Foundation
+import Metal
 
 enum RenderNodeKind: String, Sendable, Codable, Equatable, Hashable {
     case compute
@@ -29,6 +31,37 @@ struct RenderGraph {
 
     init(nodes: [RenderNode]) {
         self.nodes = nodes
+    }
+}
+
+/// 编译后的节点只保留规划所需数据。滤镜和插件由当前请求持有。
+struct RenderPlanGraph: Sendable {
+    struct Node: Sendable {
+        let kind: RenderNodeKind
+        let outputSize: C7Size?
+        let breaksFusion: Bool
+        let hasFilter: Bool
+        let isResizeFilter: Bool
+    }
+
+    let nodes: [Node]
+    let stages: [RenderStage]
+    let filterFingerprint: String
+    let modifiesAlpha: Bool
+
+    init(graph: RenderGraph, nodeDiagnostics: [RenderNodeDiagnostic], profile: RenderProfile) {
+        nodes = graph.nodes.map {
+            Node(
+                kind: $0.kind,
+                outputSize: $0.outputSize,
+                breaksFusion: $0.breaksFusion,
+                hasFilter: $0.filter != nil,
+                isResizeFilter: $0.filter is C7Resize
+            )
+        }
+        stages = GraphOptimizer.optimize(graph: graph, nodeDiagnostics: nodeDiagnostics, profile: profile)
+        filterFingerprint = graph.nodes.compactMap(\.filter).planningFingerprint
+        modifiesAlpha = graph.nodes.contains { $0.filter?.defaultAlphaBehavior == .modifiesAlpha }
     }
 }
 
@@ -793,26 +826,24 @@ public struct RenderPlanDiagnostics: Sendable, Codable, Equatable, Hashable {
     }
 }
 
-struct RenderPlan: @unchecked Sendable {
-    let graph: RenderGraph
-    let imageGraph: ImageGraph?
+struct RenderPlan: Sendable {
+    let graph: RenderPlanGraph
+    private(set) var imageGraph: ImageGraph?
     let profile: RenderProfile
     let requiresCompletedGPUWork: Bool
     let containsBoundary: Bool
     let optimizedStages: [RenderStage]
     let diagnostics: RenderPlanDiagnostics
     let executionSlots: [RenderExecutionSlot]
-    let filterFingerprint: String
 
-    init(graph: RenderGraph,
-         imageGraph: ImageGraph? = nil,
-         profile: RenderProfile,
-         requiresCompletedGPUWork: Bool,
-         containsBoundary: Bool,
-         optimizedStages: [RenderStage],
-         diagnostics: RenderPlanDiagnostics) {
+    private init(graph: RenderPlanGraph,
+                 imageGraph: ImageGraph? = nil,
+                 profile: RenderProfile,
+                 requiresCompletedGPUWork: Bool,
+                 containsBoundary: Bool,
+                 optimizedStages: [RenderStage],
+                 diagnostics: RenderPlanDiagnostics) {
         self.graph = graph
-        self.filterFingerprint = graph.nodes.compactMap(\.filter).chainRecipe.fingerprint
         self.imageGraph = imageGraph
         self.profile = profile
         self.requiresCompletedGPUWork = requiresCompletedGPUWork
@@ -822,7 +853,7 @@ struct RenderPlan: @unchecked Sendable {
         self.executionSlots = RenderExecutionCompiler.makeExecutionSlots(graph: graph, stages: optimizedStages, diagnostics: diagnostics)
     }
 
-    init(graph: RenderGraph,
+    init(graph: RenderPlanGraph,
          profile: RenderProfile,
          derivative: ImageDerivativeSpec,
          inputSize: C7Size,
@@ -841,14 +872,13 @@ struct RenderPlan: @unchecked Sendable {
          imageGraph: ImageGraph? = nil,
          graphOptimizationDecisions: [String] = []) {
         self.graph = graph
-        self.filterFingerprint = graph.nodes.compactMap(\.filter).chainRecipe.fingerprint
         self.imageGraph = imageGraph
         self.profile = profile
         let requiresCompletedGPUWork = profile.requiresCompletedGPUWorkBeforeReadback
         let containsBoundary = graph.nodes.contains(where: { $0.kind == .boundary || $0.breaksFusion })
         self.requiresCompletedGPUWork = requiresCompletedGPUWork
         self.containsBoundary = containsBoundary
-        self.optimizedStages = GraphOptimizer.optimize(graph: graph, nodeDiagnostics: nodeDiagnostics, profile: profile)
+        self.optimizedStages = graph.stages
         let sourceDerivedInputColorConversions = RenderPlan.resolveInputColorConversionCount(from: sourceDescriptor)
         let sourceDerivedInputPixelFormatConversions = RenderPlan.resolveInputPixelFormatConversionCount(from: sourceDescriptor)
         let sourceDirectPlaneBridgeCount = RenderPlan.resolveInputDirectPlaneBridgeCount(from: sourceDescriptor)
@@ -875,8 +905,7 @@ struct RenderPlan: @unchecked Sendable {
         let resolvedOutputColorSpace = outputContract.colorSpace
         let normalizedInputAlpha: AlphaType? = sourceDescriptor?.alphaType == .nonPremultiplied && outputContract.inputAlphaExpectation == .premultiplied
             ? .premultiplied : sourceDescriptor?.alphaType
-        let modifiesOpaqueCoverage = normalizedInputAlpha == .alphaIsOne && outputContract.alpha == .preserveInput
-            && graph.nodes.contains { $0.filter?.defaultAlphaBehavior == .modifiesAlpha }
+        let modifiesOpaqueCoverage = normalizedInputAlpha == .alphaIsOne && outputContract.alpha == .preserveInput && graph.modifiesAlpha
         let resolvedOutputAlphaType = outputContract.alpha.expectedAlphaType ?? (modifiesOpaqueCoverage ? .premultiplied : normalizedInputAlpha)
         let resolvedLossyConversionCount = outputContract.allowsLossyConversion ? 1 : 0
         let resolvedGraphNodeCount = imageGraph?.nodeCount ?? max(nodeDiagnostics.count, graph.nodes.count)
@@ -940,9 +969,16 @@ struct RenderPlan: @unchecked Sendable {
         diagnostics.summary
     }
 
+    func withoutImageGraph() -> RenderPlan {
+        var plan = self
+        plan.imageGraph = nil
+        return plan
+    }
+
     func withSamplerExecutionCoverage(_ coverage: SamplerExecutionCoverage) -> RenderPlan {
         RenderPlan(
             graph: graph,
+            imageGraph: imageGraph,
             profile: profile,
             requiresCompletedGPUWork: requiresCompletedGPUWork,
             containsBoundary: containsBoundary,
@@ -1484,7 +1520,7 @@ enum GraphCompiler {
             finalNodes = nodes
         }
         return RenderPlan(
-            graph: RenderGraph(nodes: finalNodes),
+            graph: RenderPlanGraph(graph: RenderGraph(nodes: finalNodes), nodeDiagnostics: nodeDiagnostics, profile: profile),
             profile: profile,
             derivative: resolvedDerivative,
             inputSize: inputSize,
@@ -1524,24 +1560,14 @@ enum GraphCompiler {
     static func resolveOutputContract(_ declared: RenderOutputContract, preserving previous: RenderOutputContract) -> RenderOutputContract {
         guard declared != .preserveInput else { return previous }
         return RenderOutputContract(
-            inputAlphaExpectation: declared.inputAlphaExpectation == .preserveInput
-                ? previous.inputAlphaExpectation
-                : declared.inputAlphaExpectation,
+            inputAlphaExpectation: declared.inputAlphaExpectation == .preserveInput ? previous.inputAlphaExpectation : declared.inputAlphaExpectation,
             alpha: declared.alpha == .preserveInput ? previous.alpha : declared.alpha,
             colorSpace: declared.colorSpace.preservesInput ? previous.colorSpace : declared.colorSpace,
             pixelFormat: declared.pixelFormat.preservesInput ? previous.pixelFormat : declared.pixelFormat,
-            additionalAttachments: declared.secondaryAttachments.isEmpty
-                ? previous.secondaryAttachments
-                : declared.secondaryAttachments,
-            colorTransferPolicy: declared.colorTransferPolicy == .automatic
-                ? previous.colorTransferPolicy
-                : declared.colorTransferPolicy,
-            toneMappingPolicy: declared.toneMappingPolicy == .preserveInput
-                ? previous.toneMappingPolicy
-                : declared.toneMappingPolicy,
-            pixelFormatFallbackPolicy: declared.pixelFormatFallbackPolicy == .preserveInput
-                ? previous.pixelFormatFallbackPolicy
-                : declared.pixelFormatFallbackPolicy,
+            additionalAttachments: declared.secondaryAttachments.isEmpty ? previous.secondaryAttachments : declared.secondaryAttachments,
+            colorTransferPolicy: declared.colorTransferPolicy == .automatic ? previous.colorTransferPolicy : declared.colorTransferPolicy,
+            toneMappingPolicy: declared.toneMappingPolicy == .preserveInput ? previous.toneMappingPolicy : declared.toneMappingPolicy,
+            pixelFormatFallbackPolicy: declared.pixelFormatFallbackPolicy == .preserveInput ? previous.pixelFormatFallbackPolicy : declared.pixelFormatFallbackPolicy,
             quantization: declared.quantization == .automatic ? previous.quantization : declared.quantization,
             allowsLossyConversion: previous.allowsLossyConversion || declared.allowsLossyConversion,
             preservesOrientation: previous.preservesOrientation && declared.preservesOrientation
@@ -1556,7 +1582,12 @@ enum GraphCompiler {
 
     private static func parameterSummary(for filter: C7FilterProtocol) -> [String: String] {
         var summary = filter.parameterDescription
-            .mapValues { String(describing: $0) }
+            .mapValues { value in
+                if filter is C7Blend, let texture = value as? MTLTexture {
+                    return RenderExecutionCompiler.texturePlanningFingerprint(texture)
+                }
+                return String(describing: value)
+            }
             .sorted { $0.key < $1.key }
             .reduce(into: [String: String]()) { partialResult, pair in
                 partialResult[pair.key] = pair.value

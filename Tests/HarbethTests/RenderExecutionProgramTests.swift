@@ -237,7 +237,7 @@ final class RenderExecutionProgramTests: XCTestCase {
         firstFilter.brightness = 0.3
         let changed = RenderExecutionCompiler.compile(filters: [firstFilter], inputSize: C7Size(width: 8, height: 6), planCacheKey: "mutable-layout")
         XCTAssertFalse(changed.reusedCachedPlan)
-        XCTAssertNotEqual(first.plan.filterFingerprint, changed.plan.filterFingerprint)
+        XCTAssertNotEqual(first.plan.graph.filterFingerprint, changed.plan.graph.filterFingerprint)
         XCTAssertEqual((changed.steps.first?.filter as? MutableExecutionFilter)?.brightness, 0.3)
     }
 

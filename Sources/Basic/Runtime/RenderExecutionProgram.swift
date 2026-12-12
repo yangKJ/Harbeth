@@ -6,6 +6,20 @@
 //
 
 import Foundation
+import Metal
+
+extension Array where Element == C7FilterProtocol {
+    var planningFingerprint: String {
+        map { filter in
+            let recipe = filter.recipeDescriptor
+            // 混合只依赖第二张纹理的规格，像素与纹理对象在编码时绑定。
+            guard filter is C7Blend else { return recipe.fingerprint }
+            let textures = filter.otherInputTextures
+            let resource = textures.isEmpty ? nil : textures.map(RenderExecutionCompiler.texturePlanningFingerprint).joined(separator: "||")
+            return recipe.fingerprint(resourceIdentity: resource)
+        }.joined(separator: " -> ")
+    }
+}
 
 /// HarbethIO 与 ImageNode 共享的内部执行快照。
 ///
@@ -71,6 +85,10 @@ final class RenderExecutionProgramCache: @unchecked Sendable {
 }
 
 enum RenderExecutionCompiler {
+    static func texturePlanningFingerprint(_ texture: MTLTexture) -> String {
+        "\(texture.width)x\(texture.height)x\(texture.depth)|format=\(texture.pixelFormat.rawValue)|type=\(texture.textureType.rawValue)|samples=\(texture.sampleCount)"
+    }
+
     static func compile(
         filters: [C7FilterProtocol],
         inputSize: C7Size,
@@ -155,11 +173,11 @@ enum RenderExecutionCompiler {
         inputSize: C7Size,
         derivative: ImageDerivativeSpec
     ) -> Bool {
-        let filterNodes = plan.graph.nodes.filter { $0.filter != nil }
+        let filterNodes = plan.graph.nodes.filter(\.hasFilter)
         guard plan.diagnostics.inputSize == inputSize,
               plan.diagnostics.derivative.fingerprint == derivative.fingerprint,
               filterNodes.count == executionFilters.count,
-              plan.filterFingerprint == executionFilters.chainRecipe.fingerprint else {
+              plan.graph.filterFingerprint == executionFilters.planningFingerprint else {
             return false
         }
 
@@ -201,11 +219,11 @@ enum RenderExecutionCompiler {
         }
     }
 
-    static func makeExecutionSlots(graph: RenderGraph, stages: [RenderStage], diagnostics: RenderPlanDiagnostics) -> [RenderExecutionSlot] {
+    static func makeExecutionSlots(graph: RenderPlanGraph, stages: [RenderStage], diagnostics: RenderPlanDiagnostics) -> [RenderExecutionSlot] {
         let diagnosticsByNode = Dictionary(diagnostics.nodes.map { ($0.index, $0) }, uniquingKeysWith: { first, _ in first })
         func isExecutableNode(at index: Int) -> Bool {
             guard graph.nodes.indices.contains(index) else { return false }
-            return graph.nodes[index].filter != nil || diagnosticsByNode[index]?.name == "DerivativeResize"
+            return graph.nodes[index].hasFilter || diagnosticsByNode[index]?.name == "DerivativeResize"
         }
 
         // 每个阶段只定位一次末尾执行节点，节点归属保留原先首次匹配的顺序。
@@ -226,7 +244,7 @@ enum RenderExecutionCompiler {
         return graph.nodes.enumerated().compactMap { nodeIndex, node in
             let diagnostic = diagnosticsByNode[nodeIndex]
             let bindingIndex: Int?
-            if node.filter != nil {
+            if node.hasFilter {
                 bindingIndex = filterIndex
                 filterIndex += 1
             } else if diagnostic?.name == "DerivativeResize" {

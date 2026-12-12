@@ -141,7 +141,7 @@ public struct EditRecipe {
             ? source.cachePolicy : .transient
         var processingNodes = plan.diagnostics.nodes.filter { $0.name != "DerivativeResize" }
         if derivative.outputSizePolicy != .source, processingNodes.isEmpty == false,
-           plan.graph.nodes.last?.filter is C7Resize {
+           plan.graph.nodes.last?.isResizeFilter == true {
             let processingFilters = makeExecutionPreviewChain(
                 inputSize: plan.diagnostics.inputSize,
                 mode: mode,

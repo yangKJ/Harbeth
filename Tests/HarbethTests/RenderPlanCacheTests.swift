@@ -301,6 +301,55 @@ final class RenderPlanCacheTests: XCTestCase {
         XCTAssertNil(weakOwner)
     }
 
+    func testTextureNodesSharePlanWithoutSharingResultsOrGraphIdentity() throws {
+        let first = try makeTexture()
+        let next = try makeTexture()
+        let firstNode = ImageNode.texture(first).applying(C7Brightness(brightness: 0.1))
+        let nextNode = ImageNode.texture(next).applying(C7Brightness(brightness: 0.1))
+        let firstSnapshot = try firstNode.makeDebugSnapshot()
+        let entryCount = HarbethContext.shared.renderPlanCacheCount()
+        let nextSnapshot = try nextNode.makeDebugSnapshot()
+        XCTAssertEqual(HarbethContext.shared.renderPlanCacheCount(), entryCount)
+        XCTAssertEqual(firstSnapshot.diagnostics, nextSnapshot.diagnostics)
+        XCTAssertNil(try nextNode.makeRenderPlan().imageGraph)
+        XCTAssertNotEqual(try firstNode.makeImageGraph().fingerprint, try nextNode.makeImageGraph().fingerprint)
+        XCTAssertNotEqual(firstNode.resolutionFingerprint(), nextNode.resolutionFingerprint())
+
+        let resized = ImageNode.texture(try makeTexture(width: 5)).applying(C7Brightness(brightness: 0.1))
+        XCTAssertEqual(try resized.makeDiagnostics().outputSize.width, 5)
+        XCTAssertGreaterThan(HarbethContext.shared.renderPlanCacheCount(), entryCount)
+    }
+
+    func testBlendPlanRebindsAuxiliaryTextureAndReleasesPreviousOwner() throws {
+        let context = HarbethContext.shared
+        let size = C7Size(width: 4, height: 4)
+        func solid(_ color: [UInt8]) throws -> MTLTexture {
+            let texture = try makeTexture()
+            let pixels = Array(repeating: color, count: 16).flatMap { $0 }
+            texture.replace(region: MTLRegionMake2D(0, 0, 4, 4), mipmapLevel: 0, withBytes: pixels, bytesPerRow: 16)
+            return texture
+        }
+        let source = try solid([0, 0, 0, 255])
+        weak var previous: (any MTLTexture)?
+        let first = try autoreleasepool {
+            let texture = try solid([255, 0, 0, 255])
+            previous = texture
+            let io = HarbethIO(element: source, filter: C7Blend(with: .sourceOver, blendTexture: texture))
+            return try XCTUnwrap(io.output().c7.rawBytes(maximumBytes: 64))
+        }
+        XCTAssertNil(previous)
+        let next = try solid([0, 255, 0, 255])
+        let io = HarbethIO(element: source, filter: C7Blend(with: .sourceOver, blendTexture: next))
+        let warm = io.makeRenderProgram(input: source)
+        XCTAssertTrue(warm.reusedCachedPlan)
+        XCTAssertEqual(warm.diagnostics.outputSize, size)
+        XCTAssertTrue(warm.steps.first?.filter.otherInputTextures.first === next)
+        let output = try XCTUnwrap(io.output().c7.rawBytes(maximumBytes: 64))
+        context.removeAllRenderPlans()
+        XCTAssertEqual(output, try io.output().c7.rawBytes(maximumBytes: 64))
+        XCTAssertNotEqual(first, output)
+    }
+
     func testLRUHitPromotesEntryToMostRecent() throws {
         let plan = try makeRealPlanStub()
         // Insert A, B, C — order should be [A, B, C].

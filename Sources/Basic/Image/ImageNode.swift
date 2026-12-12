@@ -87,6 +87,7 @@ private struct ImageNodeRenderPlanPreparation {
     let derivative: ImageDerivativeSpec?
     let samplerDescriptor: ImageSamplerDescriptor
     let cacheKey: String
+    let sharesTexturePlan: Bool
     let optimization: ImageGraphOptimizationResult
 }
 
@@ -920,7 +921,7 @@ extension ImageNode {
     public func makeDebugSnapshot(profile: RenderProfile = .stablePreview, derivative: ImageDerivativeSpec? = nil) throws -> RenderGraphDebugSnapshot {
         let sources = ImageNodeSourcePreparation()
         let plan = try makeRenderPlan(profile: profile, derivative: derivative, sources: sources)
-        let graph = try plan.imageGraph ?? makeImageGraph(profile: profile, derivative: derivative, sources: sources)
+        let graph = try plan.imageGraph ?? makeOptimizedImageGraph(profile: profile, derivative: derivative, sources: sources).graph
         let renderRecipe = try makeRenderRecipe(
             profile: profile,
             derivative: derivative,
@@ -1583,8 +1584,9 @@ extension ImageNode: ImagePromise {
         // 规划也按输入依赖迭代展开；父节点的编译栈帧只在其输入就绪后出现。
         while true {
             let sampler = samplerOverride ?? node.resolvedSamplerDescriptor
+            let textureFingerprint = node.texturePlanFingerprint
             let cacheKey = ImageNode.makeRenderPlanCacheKey(
-                nodeFingerprint: node.nodeFingerprint(sources: sources),
+                nodeFingerprint: textureFingerprint ?? node.nodeFingerprint(sources: sources),
                 profile: profile,
                 derivative: nextDerivative ?? profile.defaultDerivativeSpec,
                 samplerDescriptor: sampler
@@ -1601,6 +1603,7 @@ extension ImageNode: ImagePromise {
                 derivative: nextDerivative,
                 samplerDescriptor: sampler,
                 cacheKey: cacheKey,
+                sharesTexturePlan: textureFingerprint != nil,
                 optimization: optimization
             ))
             guard let input = node.renderPlanInput(
@@ -1620,7 +1623,9 @@ extension ImageNode: ImagePromise {
                 profile: profile,
                 sources: sources
             )
-            HarbethContext.shared.storeRenderPlan(plan, for: preparation.cacheKey)
+            // 同规格纹理可以共用计划，调试快照按当前请求生成来源图。
+            let cachedPlan = preparation.sharesTexturePlan ? plan.withoutImageGraph() : plan
+            HarbethContext.shared.storeRenderPlan(cachedPlan, for: preparation.cacheKey)
             inputPlan = plan
         }
         guard let inputPlan else { preconditionFailure("规划至少包含一个来源节点。") }
@@ -2303,6 +2308,22 @@ extension ImageNode: ImagePromise {
 
     static func filterNodeFingerprint(inputFingerprint: String, filters: [C7FilterProtocol]) -> String {
         ["filters", inputFingerprint, filters.chainRecipe.fingerprint].joined(separator: "|")
+    }
+
+    /// 直接纹理链的规划只依赖主纹理规格，结果身份继续绑定实际来源。
+    private var texturePlanFingerprint: String? {
+        let route = groupedFilterRoute()
+        guard case .source(let source) = route.input.storage, case .texture(let texture) = source else { return nil }
+        var size = C7Size(texture: texture)
+        var components = ["texturePlan", source.descriptor.fingerprint, RenderExecutionCompiler.texturePlanningFingerprint(texture)]
+        for filters in route.groups.reversed() {
+            components.append(filters.planningFingerprint)
+            for filter in filters {
+                size = filter.resize(input: size)
+                components.append("\(size.width)x\(size.height)")
+            }
+        }
+        return components.joined(separator: "|")
     }
 
     var nodeFingerprint: String { nodeFingerprint(sources: nil) }

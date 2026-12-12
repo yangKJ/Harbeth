@@ -427,9 +427,7 @@ open class RenderView: MTKView {
         #elseif os(macOS)
         return ((window?.screen ?? NSScreen.main)?.maximumPotentialExtendedDynamicRangeColorComponentValue ?? 1) > 1
         #elseif os(tvOS)
-        if #available(tvOS 26.0, *) {
-            return true
-        }
+        if #available(tvOS 26.0, *) { return true }
         return false
         #else
         return false
@@ -660,8 +658,13 @@ extension RenderView: MTKViewDelegate {
             return
         }
 
-        PreviewDrawEncoder.encode(texture: texture, vertices: vertices, pipelineState: pipelineState,
-                                  samplerState: samplerState, into: renderEncoder)
+        PreviewDrawEncoder.encode(
+            texture: texture,
+            vertices: vertices,
+            pipelineState: pipelineState,
+            samplerState: samplerState,
+            into: renderEncoder
+        )
         renderEncoder.endEncoding()
 
         currentRenderedFrame?.lease?.retainUntilCompleted(by: commandBuffer)
@@ -725,8 +728,12 @@ private extension RenderView {
     nonisolated static let presentationLog = OSLog(subsystem: "com.harbeth.preview", category: "FramePresentation")
 
     nonisolated static func tracePresentation(_ stage: StaticString, sample: UInt64, time: TimeInterval) {
-        os_log(.default, log: presentationLog, "%{public}@ sample=%{public}llu time=%{public}.9f",
-            String(describing: stage), sample, time)
+        os_log(
+            .default,
+            log: presentationLog,
+            "%{public}@ sample=%{public}llu time=%{public}.9f",
+            String(describing: stage), sample, time
+        )
     }
 
     private static func displayMode(for timingPolicy: PreviewHostTimingPolicy?) -> PreviewHostDisplayMode {
@@ -801,8 +808,13 @@ private extension RenderView {
             // 显式显示几何/采样由 Metal 宿主执行，不能被整帧 SampleBuffer 图层绕过。
             deactivateSampleBufferPreviewHost()
             setPreviewHostExecutionState(
-                .metalActive, strategy: .metalTextureHost, backingKind: .metalTextureHost,
-                payloadMode: .none, recoveredByFlush: false, fellBackToMetal: false, clearLastFailure: true
+                .metalActive,
+                strategy: .metalTextureHost,
+                backingKind: .metalTextureHost,
+                payloadMode: .none,
+                recoveredByFlush: false,
+                fellBackToMetal: false,
+                clearLastFailure: true
             )
         case .metalTextureHost, .sampleBufferRematerializedHost:
             setPreviewHostExecutionState(

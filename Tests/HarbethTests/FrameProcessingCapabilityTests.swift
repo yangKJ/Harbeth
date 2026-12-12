@@ -126,7 +126,7 @@ final class FrameProcessingCapabilityTests: XCTestCase {
             parameterSummary: [:]
         )
         let plan = RenderPlan(
-            graph: graph,
+            graph: RenderPlanGraph(graph: graph, nodeDiagnostics: [node], profile: .stablePreview),
             profile: .stablePreview,
             derivative: RenderProfile.stablePreview.defaultDerivativeSpec,
             inputSize: size,

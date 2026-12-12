@@ -56,6 +56,10 @@ struct FilterRecipeDescriptor: Sendable, Hashable, Codable {
     }
 
     var fingerprint: String {
+        fingerprint(resourceIdentity: resourceIdentity)
+    }
+
+    func fingerprint(resourceIdentity: String?) -> String {
         var components = [
             stableTypeID,
             modifier,

@@ -25,7 +25,7 @@ final class RenderGraphTests: XCTestCase {
         )
         let profile = RenderProfile.readbackQuality
         let plan = RenderPlan(
-            graph: graph,
+            graph: RenderPlanGraph(graph: graph, nodeDiagnostics: [diagnostics], profile: profile),
             profile: profile,
             derivative: profile.defaultDerivativeSpec,
             inputSize: size,

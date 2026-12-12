@@ -353,7 +353,9 @@ extension HarbethIO {
                     }
                 }
             },
-            onDiscard: { _ in complete(.failure(.renderableTaskCancelled)) }
+            onDiscard: { _ in
+                complete(.failure(.renderableTaskCancelled))
+            }
         )
     }
 
@@ -498,12 +500,6 @@ extension HarbethIO {
 extension HarbethIO {
     func makeRenderProgram(input texture: MTLTexture, derivative: ImageDerivativeSpec? = nil, sourceDescriptor: ImageSourceDescriptor? = nil) -> RenderExecutionProgram {
         let inputSize = C7Size(texture: texture)
-        // Cache key covers exactly what `GraphCompiler.compile` consumes on this path: the filter
-        // chain recipe (type + kernel + parameters, via the same `chainRecipe` fingerprint ImageNode
-        // uses), the input dimensions, and the render profile (which also fixes the derivative).
-        // `compilationSource` is constant (`.filtersPrimitive`) here, so it is a fixed prefix.
-        // Same key ⇒ identical plan, so a stable chain rendered repeatedly (realtime / video) only
-        // compiles the render graph once instead of on every frame.
         let effectiveDerivative = derivative ?? renderProfile.defaultDerivativeSpec
         var size = inputSize
         let sourceSizes = filters.map { filter -> String in
@@ -511,20 +507,23 @@ extension HarbethIO {
             return "\(size.width)x\(size.height)"
         }.joined(separator: ",")
         let sourceFilterFingerprint = filters.chainRecipe.fingerprint
-        // 平面解码节点持有当前帧的 CVPixelBuffer 与 CVMetalTexture，计划只能活在本次执行中。
-        let cacheKey: String? = filters.contains { $0 is PreparedYCbCrDecode } ? nil : [
+        let planFilterFingerprint = filters.contains { $0 is C7Blend } ? filters.planningFingerprint : sourceFilterFingerprint
+        // 平面解码保持单次请求隔离。全局计划与单条 IO 的已绑定执行程序使用各自的键。
+        let planKey: String? = filters.contains { $0 is PreparedYCbCrDecode } ? nil : [
             "filtersPrimitive",
             "generation=\(HarbethContext.shared.executionGeneration)",
             "sizes=\(sourceSizes)",
-            "executionProgram=v1",
-            sourceFilterFingerprint,
-            "input=\(inputSize.width)x\(inputSize.height)",
+            planFilterFingerprint,
+            "input=\(RenderExecutionCompiler.texturePlanningFingerprint(texture))",
             "profile=\(renderProfile.rawValue)",
             "derivative=\(effectiveDerivative.fingerprint)",
             "source=\(sourceDescriptor?.fingerprint ?? "none")",
-            "auxiliary=\(filters.flatMap { $0.otherInputTextures }.map { String(describing: ObjectIdentifier($0)) }.joined(separator: ","))",
         ].joined(separator: "|")
-        let cachedProgram = cacheKey.flatMap { executionProgramCache?.value(for: $0) }
+        let programKey = executionProgramCache == nil ? nil : planKey.map { key in
+            let resources = filters.flatMap { $0.otherInputTextures }.map { String(describing: ObjectIdentifier($0)) }
+            return [key, sourceFilterFingerprint, resources.joined(separator: ",")].joined(separator: "|")
+        }
+        let cachedProgram = programKey.flatMap { executionProgramCache?.value(for: $0) }
         let program = cachedProgram ?? RenderExecutionCompiler.compile(
             filters: filters,
             inputSize: inputSize,
@@ -532,10 +531,10 @@ extension HarbethIO {
             derivative: effectiveDerivative,
             compilationSource: .filtersPrimitive,
             sourceDescriptor: sourceDescriptor,
-            planCacheKey: cacheKey,
+            planCacheKey: planKey,
             sourceFilterFingerprint: PointwiseFusionPlanner.canReuseSourceFingerprint(filters) ? sourceFilterFingerprint : nil
         )
-        if let cacheKey { executionProgramCache?.store(program, for: cacheKey) }
+        if let programKey { executionProgramCache?.store(program, for: programKey) }
         HarbethContext.shared.performanceMonitor.recordPipelineCacheLookup(
             "renderPlan",
             hit: program.reusedCachedPlan
