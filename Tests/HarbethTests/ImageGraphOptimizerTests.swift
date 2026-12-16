@@ -5,6 +5,28 @@ import CoreGraphics
 
 final class ImageGraphOptimizerTests: XCTestCase {
 
+    func testLayerGraphTracksOrderedContentAndRepeatedMaskReads() throws {
+        let background = try makeTexture(width: 8, height: 6)
+        let a = try makeTexture(width: 4, height: 3)
+        let b = try makeTexture(width: 4, height: 3)
+        let mask = MaskDescriptor(texture: try makeTexture(width: 4, height: 3))
+        func node(_ first: MTLTexture, _ second: MTLTexture) -> ImageNode {
+            .layerComposite(.init(background: .texture(background), layers: [
+                ImageLayer(content: .texture(first), mask: mask),
+                ImageLayer(content: .texture(second), compositingMask: mask)
+            ]))
+        }
+        let graph = try node(a, b).makeImageGraph()
+        XCTAssertEqual(Set(graph.edges.map(\.label)), ["background", "layer[0]", "mask[0]", "layer[1]", "compositingMask[1]"])
+        XCTAssertTrue(graph.edges.allSatisfy { $0.to == graph.rootNodeID })
+        XCTAssertEqual(graph.sharedDependencyNodeCount, 1)
+        XCTAssertNotEqual(graph.fingerprint, try node(b, a).makeImageGraph().fingerprint)
+        let diagnostics = try node(a, b).makeDiagnostics()
+        XCTAssertEqual(diagnostics.graphNodeCount, graph.nodeCount)
+        XCTAssertEqual(diagnostics.graphEdgeCount, graph.edgeCount)
+        XCTAssertEqual(diagnostics.sharedDependencyNodeCount, 1)
+    }
+
     func testNodeBuildsStableImageGraph() throws {
         let input = try makeTexture(width: 4, height: 4)
         let node = ImageNode

@@ -193,6 +193,58 @@ final class RenderPlanCacheTests: XCTestCase {
         XCTAssertNotEqual(linearKey, nearestKey)
     }
 
+    func testImageNodePointwiseValueChangesReusePlanAndPreserveCurrentDiagnostics() throws {
+        let texture = try NeighborhoodTestImage.make(width: 2, height: 2,
+            values: [0.2, 0.3, 0.4, 1, 0.4, 0.3, 0.2, 1, 0.1, 0.8, 0.2, 1, 0.7, 0.2, 0.5, 1])
+        func node(_ brightness: Float, _ contrast: Float) -> ImageNode {
+            ImageNode.texture(texture)
+                .applying(C7Brightness(brightness: brightness))
+                .applying(C7Contrast(contrast: contrast))
+        }
+        let first = node(0.05, 1.05)
+        let changed = node(0.25, 0.85)
+        let firstDiagnostics = try first.makeDiagnostics()
+        let count = HarbethContext.shared.renderPlanCacheCount()
+        let changedDiagnostics = try changed.makeDiagnostics()
+        XCTAssertEqual(HarbethContext.shared.renderPlanCacheCount(), count)
+        XCTAssertNotEqual(firstDiagnostics.nodes, changedDiagnostics.nodes)
+        let changedPixels = try NeighborhoodTestImage.read(changed.makeTexture())
+        XCTAssertNotEqual(try NeighborhoodTestImage.read(first.makeTexture()), changedPixels)
+
+        HarbethContext.shared.removeAllRenderPlans()
+        XCTAssertEqual(try changed.makeDiagnostics().nodes, changedDiagnostics.nodes)
+        XCTAssertEqual(try NeighborhoodTestImage.read(changed.makeTexture()), changedPixels)
+    }
+
+    func testMixedPointwiseGroupsReuseStructureButRadiusChangeMissesPlan() throws {
+        let texture = try NeighborhoodTestImage.make(width: 4, height: 4,
+            values: Array(repeating: [Float](arrayLiteral: 0.35, 0.2, 0.6, 1), count: 16).flatMap { $0 })
+        func filters(_ brightness: Float, _ saturation: Float, _ radius: Float) -> [C7FilterProtocol] {
+            [C7Brightness(brightness: brightness), C7Contrast(contrast: 1.1), C7GaussianBlur(radius: radius),
+             C7Saturation(saturation: saturation), C7Exposure(exposure: 0.15)]
+        }
+        func program(_ brightness: Float, _ saturation: Float, _ radius: Float) -> RenderExecutionProgram {
+            HarbethIO(element: texture, filters: filters(brightness, saturation, radius)).makeRenderProgram(input: texture)
+        }
+
+        let first = program(0.05, 1.1, 1.2)
+        let changed = program(0.2, 0.8, 1.2)
+        XCTAssertTrue(changed.reusedCachedPlan)
+        XCTAssertFalse(changed.reusedBoundProgram)
+        XCTAssertNotEqual(first.diagnostics.nodes, changed.diagnostics.nodes)
+        let output = try HarbethIO(element: texture, filters: filters(0.2, 0.8, 1.2)).output()
+        let pixels = try NeighborhoodTestImage.read(output)
+
+        HarbethContext.shared.removeAllRenderPlans()
+        let rebuilt = program(0.2, 0.8, 1.2)
+        XCTAssertEqual(rebuilt.diagnostics.nodes, changed.diagnostics.nodes)
+        XCTAssertEqual(try NeighborhoodTestImage.read(try HarbethIO(element: texture,
+            filters: filters(0.2, 0.8, 1.2)).output()), pixels)
+
+        let radiusChanged = program(0.2, 0.8, 2.0)
+        XCTAssertFalse(radiusChanged.reusedCachedPlan)
+    }
+
     func testRecipeResolutionFingerprintChangesWithLocalEffectsAndLoadingOptions() throws {
         let mask = try makeTexture(width: 1, height: 1)
         let source = ImageSource.asset(

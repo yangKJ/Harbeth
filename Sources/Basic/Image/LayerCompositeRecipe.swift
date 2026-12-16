@@ -107,10 +107,14 @@ public struct ImageLayer {
     public var rotation: Float
     public var tintColor: SIMD4<Float>?
     public var mask: MaskDescriptor?
-    public var maskRecipe: MaskCompositeRecipe?
+    public var maskRecipe: MaskCompositeRecipe? {
+        didSet { maskSource = maskRecipe.map(AnyMaskRecipe.init) }
+    }
     var maskSource: AnyMaskRecipe?
     public var compositingMask: MaskDescriptor?
-    public var compositingMaskRecipe: MaskCompositeRecipe?
+    public var compositingMaskRecipe: MaskCompositeRecipe? {
+        didSet { compositingMaskSource = compositingMaskRecipe.map(AnyMaskRecipe.init) }
+    }
     var compositingMaskSource: AnyMaskRecipe?
     public var programmableBlend: LayerProgrammableBlend?
     public var cornerRadius: Float
@@ -350,6 +354,16 @@ public struct ImageLayer {
         "f64:\(value.bitPattern)"
     }
 
+    /// 两条渲染路径共用图层的合成参数，程序化混合先按 sourceOver 准备透明画布。
+    func composite(texture: MTLTexture, mask: MaskDescriptor?, compositingMask: MaskDescriptor?) -> LayerComposite {
+        LayerComposite(
+            layerTexture: texture, mask: mask, compositingMask: compositingMask,
+            normalizedFrame: normalizedFrame, contentRegion: contentRegion, opacity: opacity,
+            blendMode: programmableBlend == nil ? blendMode : .sourceOver,
+            cornerRadius: cornerRadius, cornerCurve: cornerCurve, tintColor: tintColor
+        )
+    }
+
     func preparationFilters(inputSize: C7Size) -> [C7FilterProtocol] {
         var value = transform
         if rotation.truncatingRemainder(dividingBy: 360) != 0 { value.rotationDegrees += rotation }
@@ -514,10 +528,12 @@ extension LayerCompositeRecipe {
     func makeRenderPlan(profile: RenderProfile? = nil,
                         derivative: ImageDerivativeSpec? = nil,
                         samplerDescriptor: ImageSamplerDescriptor = .default,
+                        optimization: ImageGraphOptimizationResult? = nil,
                         sources: ImageNodeSourcePreparation = ImageNodeSourcePreparation()) throws -> RenderPlan {
         let effectiveProfile = profile ?? self.profile
-        let placeholderTexture = try sources.texture(for: background)
-        let backgroundSize = background.resolvedSizeHint ?? C7Size(texture: placeholderTexture)
+        let backgroundSize = try background.resolvedSizeHint ?? C7Size(texture: sources.texture(for: background))
+        let backgroundFormat = background.descriptor.texturePixelFormat?.metalPixelFormat
+            ?? background.descriptor.yCbCrDecodeContract?.destinationPixelFormat
         var layerPreparationFilters: [C7FilterProtocol] = []
         var preparationBytes = 0
         var preparationCount = 0
@@ -538,25 +554,16 @@ extension LayerCompositeRecipe {
                 preparationCount += program.diagnostics.physicalTextureCount
             }
             if layer.programmableBlend != nil {
-                preparationBytes += backgroundSize.width * backgroundSize.height * placeholderTexture.pixelFormat.renderBytesPerPixel
+                let format = try backgroundFormat ?? sources.texture(for: background).pixelFormat
+                preparationBytes += backgroundSize.width * backgroundSize.height * format.renderBytesPerPixel
                 preparationCount += 1
             }
         }
         let filters = try layers.flatMap { layer -> [C7FilterProtocol] in
-            let resolvedMask = try layer.resolvedMaskDescriptor()
-            let resolvedCompositingMask = try layer.resolvedCompositingMaskDescriptor()
-            let composite = LayerComposite(
-                layerTexture: placeholderTexture,
-                mask: resolvedMask,
-                compositingMask: resolvedCompositingMask,
-                normalizedFrame: layer.normalizedFrame,
-                contentRegion: layer.contentRegion,
-                opacity: layer.opacity,
-                blendMode: layer.programmableBlend == nil ? layer.blendMode : .sourceOver,
-                cornerRadius: layer.cornerRadius,
-                cornerCurve: layer.cornerCurve,
-                tintColor: layer.tintColor
-            )
+            let format = layer.content.descriptor.texturePixelFormat?.metalPixelFormat
+                ?? layer.content.descriptor.yCbCrDecodeContract?.destinationPixelFormat
+                ?? backgroundFormat ?? .rgba8Unorm
+            let composite = LayerComposite(planning: layer, pixelFormat: format)
             guard let programmableBlend = layer.programmableBlend else {
                 return [composite]
             }
@@ -564,7 +571,7 @@ extension LayerCompositeRecipe {
                 composite,
                 C7ProgrammableBlend(
                     functionName: programmableBlend.functionName,
-                    blendTexture: placeholderTexture,
+                    blendTexture: try sources.texture(for: background),
                     intensity: programmableBlend.intensity,
                     librarySource: programmableBlend.librarySource,
                     functionConstants: programmableBlend.functionConstants
@@ -580,6 +587,8 @@ extension LayerCompositeRecipe {
             outputContract: outputContract,
             samplerDescriptor: samplerDescriptor,
             sourceDescriptor: background.descriptor,
+            imageGraph: optimization?.graph,
+            graphOptimizationDecisions: optimization?.decisions ?? [],
             preparationCost: (preparationBytes, preparationCount)
         ).plan
         let preparationCoverage = SamplerExecutionAdapter.coverage(
@@ -642,18 +651,7 @@ extension LayerCompositeRecipe {
                 if let programmableBlend = layer.programmableBlend {
                     let preparedLayer = try makeTransparentCanvas(matching: current)
                     allocatedTextures.append(preparedLayer)
-                    let canvasComposite = LayerComposite(
-                        layerTexture: layerTexture,
-                        mask: resolvedMask,
-                        compositingMask: resolvedCompositingMask,
-                        normalizedFrame: layer.normalizedFrame,
-                        contentRegion: layer.contentRegion,
-                        opacity: layer.opacity,
-                        blendMode: .sourceOver,
-                        cornerRadius: layer.cornerRadius,
-                        cornerCurve: layer.cornerCurve,
-                        tintColor: layer.tintColor
-                    )
+                    let canvasComposite = layer.composite(texture: layerTexture, mask: resolvedMask, compositingMask: resolvedCompositingMask)
                     let layerCanvas = try encode(preparedLayer, filters: [canvasComposite])
                     let blend = C7ProgrammableBlend(
                         functionName: programmableBlend.functionName,
@@ -665,19 +663,7 @@ extension LayerCompositeRecipe {
                     current = try encode(current, filters: [blend])
                     continue
                 }
-                let composite = LayerComposite(
-                    layerTexture: layerTexture,
-                    mask: resolvedMask,
-                    compositingMask: resolvedCompositingMask,
-                    normalizedFrame: layer.normalizedFrame,
-                    contentRegion: layer.contentRegion,
-                    opacity: layer.opacity,
-                    blendMode: layer.blendMode,
-                    cornerRadius: layer.cornerRadius,
-                    cornerCurve: layer.cornerCurve,
-                    tintColor: layer.tintColor
-                )
-                pending.append(composite)
+                pending.append(layer.composite(texture: layerTexture, mask: resolvedMask, compositingMask: resolvedCompositingMask))
             }
             try flushLayers()
             // 输出合同无需另做转换时，末步缩放可与图层共用提交，保持原来的先合成后缩放顺序。

@@ -91,16 +91,26 @@ struct C7FusedPointOperations: C7FilterProtocol, FusedKernelProtocol {
 enum PointwiseFusionPlanner {
     static let maximumOperationCount = 16
 
-    /// 只有白名单内的值类型点运算可以用操作顺序替代参数值。分组、采样和输出规格由调用处隔离。
+    /// 仅内置点运算可以忽略数值。固定邻域保留完整参数，未知算子按原有配方处理。
     static func layoutKey(_ filters: [C7FilterProtocol]) -> String? {
         guard !filters.isEmpty else { return nil }
-        var kinds = [UInt8]()
-        kinds.reserveCapacity(filters.count)
+        var key = "point-layout:"
+        var hasPoint = false
         for filter in filters {
-            guard let kind = operation(for: filter)?.kind else { return nil }
-            kinds.append(UInt8(ascii: "0") + UInt8(kind.rawValue))
+            if let kind = operation(for: filter)?.kind {
+                key += String(Int(kind.rawValue))
+                hasPoint = true
+            } else if let blur = filter as? C7GaussianBlur {
+                key += "|gaussian:\(blur.radius.bitPattern)|"
+            } else {
+                return nil
+            }
         }
-        return "point-layout:" + String(decoding: kinds, as: UTF8.self)
+        return hasPoint ? key : nil
+    }
+
+    static func isBuiltInPointOperation(_ filter: C7FilterProtocol) -> Bool {
+        operation(for: filter) != nil
     }
 
     static func makeExecutionFilters(_ filters: [C7FilterProtocol]) -> [C7FilterProtocol] {

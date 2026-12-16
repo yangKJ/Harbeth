@@ -125,9 +125,9 @@ extension HarbethIO where Dest == MTLTexture {
         }
         var io = HarbethIO<MTLTexture>(element: element, filters: chain, identifier: identifier).configured(for: profile)
         io.bufferPixelFormat = bufferPixelFormat
-        // 外部纹理可能来自采集池或临时图层，编译缓存不能延长这些帧的驻留时间。
-        if chain.allSatisfy({ $0.otherInputTextures.isEmpty }) {
-            io.executionProgramCache = context?.cache(for: identifier)
+        // 不跨帧保存未知算子。即使参数相同，新实例也可能携带自己的编码回调或外部资源。
+        if let context, chain.allSatisfy(RenderExecutionProgramCache.canShareBinding) {
+            io.executionProgramCache = context.cache(for: identifier)
         }
         let program = io.makeRenderProgram(input: element)
         context?.record(reused: program.reusedCachedPlan, bound: program.reusedBoundProgram)
@@ -281,6 +281,19 @@ extension ImageNode {
                 into: commandBuffer, inputColorSpace: inputColorSpace, workingColorSpace: workingColorSpace,
                 inputColorProfile: inputColorProfile, context: context, pixelFormat: pixelFormat,
                 profile: profile, identifier: identifier + ".background", generation: generation, alphaType: alphaType)
+            var composites: [C7FilterProtocol] = []
+            composites.reserveCapacity(recipe.layers.count)
+            func flushComposites(endingAt index: Int) throws {
+                guard !composites.isEmpty else { return }
+                let background = current
+                let inputs = HarbethUncheckedTransfer(value: (background, composites))
+                commandBuffer.addCompletedHandler { _ in withExtendedLifetime(inputs.value) {} }
+                current = try ImageNode.texture(background.texture).applying(filters: composites).encodeFrame(
+                    into: commandBuffer, inputColorSpace: workingColorSpace, workingColorSpace: workingColorSpace,
+                    context: context, pixelFormat: pixelFormat, profile: profile,
+                    identifier: identifier + ".composite.\(index)", generation: generation, alphaType: .premultiplied)
+                composites.removeAll(keepingCapacity: true)
+            }
             for (index, layer) in recipe.layers.enumerated() {
                 guard layer.layoutUnit == .normalized, layer.maskSource == nil,
                       layer.compositingMaskSource == nil, layer.programmableBlend == nil,
@@ -291,22 +304,25 @@ extension ImageNode {
                     throw HarbethError.configurationInvalid("图层输入必须先准备为纹理。")
                 }
                 let filters = layer.preparationFilters(inputSize: C7Size(texture: texture))
-                let prepared = try ImageNode.texture(texture).applying(filters: filters).encodeFrame(
-                    into: commandBuffer, inputColorSpace: inputColorSpace, workingColorSpace: workingColorSpace,
-                    inputColorProfile: inputColorProfile, context: context, pixelFormat: pixelFormat,
-                    profile: profile, identifier: identifier + ".layer.\(index)", generation: generation,
-                    alphaType: .premultiplied)
-                let composite = LayerComposite(layerTexture: prepared.texture, mask: layer.mask,
-                    compositingMask: layer.compositingMask, normalizedFrame: layer.normalizedFrame,
-                    contentRegion: layer.contentRegion, opacity: layer.opacity, blendMode: layer.blendMode,
-                    cornerRadius: layer.cornerRadius, cornerCurve: layer.cornerCurve, tintColor: layer.tintColor)
-                let previous = current
-                current = try ImageNode.texture(previous.texture).applying(composite).encodeFrame(
-                    into: commandBuffer, inputColorSpace: workingColorSpace, workingColorSpace: workingColorSpace,
-                    context: context, pixelFormat: pixelFormat, profile: profile,
-                    identifier: identifier + ".composite.\(index)", generation: generation, alphaType: .premultiplied)
-                commandBuffer.addCompletedHandler { _ in withExtendedLifetime((previous, prepared)) {} }
+                let layerTexture: MTLTexture
+                if filters.isEmpty, inputColorSpace == workingColorSpace, texture.pixelFormat == pixelFormat,
+                   pixelFormat != .rgba8Unorm_srgb, pixelFormat != .bgra8Unorm_srgb,
+                   texture.device === commandBuffer.device {
+                    layerTexture = texture
+                } else {
+                    // 自定义准备步骤可能读取外部状态，不能越过此前图层的编码边界。
+                    try flushComposites(endingAt: index - 1)
+                    let prepared = try ImageNode.texture(texture).applying(filters: filters).encodeFrame(
+                        into: commandBuffer, inputColorSpace: inputColorSpace, workingColorSpace: workingColorSpace,
+                        inputColorProfile: inputColorProfile, context: context, pixelFormat: pixelFormat,
+                        profile: profile, identifier: identifier + ".layer.\(index)", generation: generation,
+                        alphaType: .premultiplied)
+                    commandBuffer.addCompletedHandler { _ in withExtendedLifetime(prepared) {} }
+                    layerTexture = prepared.texture
+                }
+                composites.append(layer.composite(texture: layerTexture, mask: layer.mask, compositingMask: layer.compositingMask))
             }
+            try flushComposites(endingAt: recipe.layers.count - 1)
             let target = recipe.derivative.resolvedOutputSize(for: C7Size(texture: current.texture))
             if target != C7Size(texture: current.texture) {
                 chain.append(C7Resize(width: Float(target.width), height: Float(target.height)))

@@ -60,6 +60,31 @@ final class TexturePoolIndexRegressionTests: XCTestCase {
         XCTAssertNil(pool.dequeueTexture(matching: descriptor, allowsSizeTolerance: false))
     }
 
+    func testPurgeDuringPrewarmDiscardsOldAllocationWithoutBlockingPool() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let pool = TexturePool(device: device, maxMemoryUsage: 8 * 1024 * 1024)
+        let target = descriptor(device: device, width: 32, height: 24)
+        let purged = DispatchSemaphore(value: 0)
+        var allocations = 0
+        pool.prewarmTexturePoolSync(descriptors: [target]) { device, descriptor in
+            allocations += 1
+            DispatchQueue.global().async {
+                pool.purgeAllTexturesSync()
+                purged.signal()
+            }
+            XCTAssertEqual(purged.wait(timeout: .now() + 2), .success)
+            return device.makeTexture(descriptor: descriptor)
+        }
+        XCTAssertEqual(allocations, 1)
+        XCTAssertEqual(pool.statistics.currentTextureCount, 0)
+        pool.prewarmTexturePoolSync(descriptors: [target, target])
+        XCTAssertEqual(pool.statistics.currentTextureCount, 2)
+        pool.prewarmTexturePoolSync(descriptors: [target]) { _, _ in
+            XCTFail("热池不应重复申请纹理")
+            return nil
+        }
+    }
+
     func testMultipleTexturesAndBudgetEvictionKeepStatisticsConservative() throws {
         let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
         let pool = TexturePool(device: device, maxMemoryUsage: 1024)

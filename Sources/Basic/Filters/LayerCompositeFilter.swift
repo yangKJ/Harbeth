@@ -9,7 +9,9 @@ import CoreGraphics
 import Metal
 
 public struct LayerComposite: C7FilterProtocol {
-    let layerTexture: MTLTexture
+    private let layerTexture: MTLTexture?
+    private let layerPixelFormat: MTLPixelFormat
+    private let planningIdentity: String?
     let mask: MaskDescriptor?
     let compositingMask: MaskDescriptor?
     let normalizedFrame: CGRect
@@ -31,6 +33,8 @@ public struct LayerComposite: C7FilterProtocol {
                 cornerCurve: LayerCornerCurve = .circular,
                 tintColor: SIMD4<Float>? = nil) {
         self.layerTexture = layerTexture
+        self.layerPixelFormat = layerTexture.pixelFormat
+        self.planningIdentity = nil
         self.mask = mask
         self.compositingMask = compositingMask
         self.normalizedFrame = normalizedFrame.standardized
@@ -42,8 +46,26 @@ public struct LayerComposite: C7FilterProtocol {
         self.tintColor = tintColor
     }
 
+    /// 只用于生成计划。纹理和程序化蒙版在通过预算检查后由图层执行器绑定。
+    init(planning layer: ImageLayer, pixelFormat: MTLPixelFormat) {
+        layerTexture = nil
+        layerPixelFormat = pixelFormat
+        planningIdentity = layer.fingerprint
+        mask = layer.mask
+        compositingMask = layer.compositingMask
+        normalizedFrame = layer.normalizedFrame.standardized
+        contentRegion = layer.contentRegion.standardized
+        opacity = min(max(layer.opacity, 0), 1)
+        blendMode = layer.programmableBlend == nil ? layer.blendMode : .sourceOver
+        cornerRadius = max(layer.cornerRadius, 0)
+        cornerCurve = layer.cornerCurve
+        tintColor = layer.tintColor
+    }
+
+    public var kernelConfigurationIdentity: String? { planningIdentity }
+
     public var modifier: ModifierEnum {
-        .compute(kernel: layerTexture.pixelFormat == .rgba32Float ? "InnerLayerCompositeFloat32" : "InnerLayerComposite")
+        .compute(kernel: layerPixelFormat == .rgba32Float ? "InnerLayerCompositeFloat32" : "InnerLayerComposite")
     }
 
     public var kernelParameterBindings: [KernelParameterBinding] {
@@ -101,7 +123,8 @@ public struct LayerComposite: C7FilterProtocol {
     }
 
     public var otherInputTextures: C7InputTextures {
-        [
+        guard let layerTexture else { return [] }
+        return [
             layerTexture,
             mask?.texture ?? layerTexture,
             compositingMask?.texture ?? layerTexture

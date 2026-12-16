@@ -90,6 +90,9 @@ final class TexturePool: @unchecked Sendable {
     private var sizeBuckets: [SizeBucket: Set<CacheEntry>]?
     private var textureToKey: [ObjectIdentifier: TextureDescriptorContract] = [:]
     private var directCachedMemoryUsage = 0
+    private var warming: Set<TextureDescriptorContract> = []
+    private var purgeGeneration: UInt64 = 0
+    private var pendingPrewarmBytes = 0
     private var heaps: [HeapKey: [MTLHeap]] = [:]
     private var knownHeapIdentifiers: Set<ObjectIdentifier> = []
     private var statisticsStorage = TexturePoolStatistics()
@@ -333,35 +336,50 @@ final class TexturePool: @unchecked Sendable {
         prewarm(requests: requests, synchronously: true)
     }
 
-    /// 按完整 descriptor 同步预热；数组中的每个 descriptor 都代表一个纹理需求。
-    func prewarmTexturePoolSync(descriptors: [MTLTextureDescriptor]) {
-        let validDescriptors = descriptors.filter { descriptor in
-            descriptor.width > 0 && descriptor.height > 0 && descriptor.depth > 0 &&
-            descriptor.mipmapLevelCount > 0 && descriptor.arrayLength > 0 &&
-            descriptor.sampleCount > 0 && descriptor.pixelFormat != .invalid
+    /// 按完整纹理规格同步预热，重复的描述符表示需要多张同规格纹理。
+    func prewarmTexturePoolSync(
+        descriptors: [MTLTextureDescriptor],
+        allocate: (MTLDevice, MTLTextureDescriptor) -> MTLTexture? = { $0.makeTexture(descriptor: $1) }
+    ) {
+        var requests: [TextureDescriptorContract: (descriptor: MTLTextureDescriptor, count: Int)] = [:]
+        for descriptor in descriptors {
+            guard descriptor.width > 0, descriptor.height > 0, descriptor.depth > 0,
+                  descriptor.mipmapLevelCount > 0, descriptor.arrayLength > 0,
+                  descriptor.sampleCount > 0, descriptor.pixelFormat != .invalid else { continue }
+            let key = TextureDescriptorContract(descriptor: descriptor)
+            requests[key, default: (descriptor, 0)].count += 1
         }
-        guard !validDescriptors.isEmpty else { return }
+        guard !requests.isEmpty else { return }
         let ledger = RenderResourceObservationScope.current
-        queue.sync(flags: .barrier) {
-            var requests: [TextureDescriptorContract: (descriptor: MTLTextureDescriptor, count: Int)] = [:]
-            for descriptor in validDescriptors {
-                let key = TextureDescriptorContract(descriptor: descriptor)
-                if let request = requests[key] {
-                    requests[key] = (request.descriptor, request.count + 1)
-                } else {
-                    requests[key] = (descriptor, 1)
-                }
+        for (key, request) in requests {
+            // 热池只读检查。驱动查询和分配均在屏障外进行，避免阻塞无关纹理的借用与归还。
+            let generation = queue.sync { () -> UInt64? in
+                guard (cache[key]?.textures.count ?? 0) < request.count, !warming.contains(key) else { return nil }
+                return purgeGeneration
             }
-            for (key, request) in requests {
-                let neededCount = max(request.count - (cache[key]?.textures.count ?? 0), 0)
-                guard neededCount > 0 else { continue }
-                let size = device.heapTextureSizeAndAlign(descriptor: request.descriptor).size
-                guard size > 0, size <= maxMemoryUsage / request.count else { continue }
-                for _ in 0..<neededCount {
-                    guard let texture = device.makeTexture(descriptor: request.descriptor) else { break }
-                    ledger?.recordPrewarm(texture)
-                    enqueueTextureLocked(texture)
-                }
+            guard let generation else { continue }
+            let size = device.heapTextureSizeAndAlign(descriptor: request.descriptor).size
+            guard size > 0, size <= maxMemoryUsage / request.count else { continue }
+            let count = queue.sync(flags: .barrier) { () -> Int in
+                let missing = request.count - (cache[key]?.textures.count ?? 0)
+                guard generation == purgeGeneration, missing > 0,
+                      size * missing <= maxMemoryUsage - pendingPrewarmBytes, warming.insert(key).inserted else { return 0 }
+                pendingPrewarmBytes += size * missing
+                return missing
+            }
+            guard count > 0 else { continue }
+            var textures: [MTLTexture] = []
+            for _ in 0..<count {
+                guard let texture = allocate(device, request.descriptor) else { break }
+                ledger?.recordPrewarm(texture)
+                textures.append(texture)
+            }
+            queue.sync(flags: .barrier) {
+                warming.remove(key)
+                pendingPrewarmBytes -= size * count
+                guard purgeGeneration == generation else { return }
+                let remaining = max(0, request.count - (cache[key]?.textures.count ?? 0))
+                for texture in textures.prefix(remaining) { enqueueTextureLocked(texture) }
             }
         }
     }
@@ -620,6 +638,7 @@ final class TexturePool: @unchecked Sendable {
     }
 
     private func purgeAllTexturesLocked() {
+        purgeGeneration &+= 1
         // 清空时主动断链，避免大量键集中释放时递归销毁整条链。
         for entry in cache.values { entry.previous = nil; entry.next = nil }
         cache.removeAll()

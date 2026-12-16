@@ -63,6 +63,17 @@ final class RenderExecutionProgramCache: @unchecked Sendable {
     private let lock = NSLock()
     private var entry: (String, RenderExecutionProgram)?
 
+    /// 共享编码上下文仅复用已经确认没有外部状态的内置值类型，其余算子仍可复用纯计划。
+    static func canShareBinding(_ filter: C7FilterProtocol) -> Bool {
+        switch filter {
+        case is C7TextureGeometry, is C7PixelFormatChange, is C7PremultiplyAlpha, is C7UnpremultiplyAlpha,
+             is C7RGBColorSpaceConversion, is C7RGBTransferConversion, is C7GaussianBlur:
+            return true
+        default:
+            return PointwiseFusionPlanner.isBuiltInPointOperation(filter)
+        }
+    }
+
     func value(for key: String) -> RenderExecutionProgram? {
         lock.lock()
         defer { lock.unlock() }

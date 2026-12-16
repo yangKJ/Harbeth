@@ -142,6 +142,74 @@ final class ImageNodeObservabilityTests: XCTestCase {
                       "FrameRenderToken.identifier should still be ImageNode-prefixed, got \(frame.token.identifier)")
     }
 
+    func testMonitorRetainsActiveRequestsButBoundsCompletedIdentifiers() throws {
+        let monitor = PerformanceMonitor(enabled: true)
+        var configuration = PerformanceMonitor.Configuration()
+        configuration.enabled = true
+        configuration.maxStoredMetrics = 8
+        monitor.configure(configuration)
+        monitor.beginMonitoring("active")
+        for index in 0..<300 {
+            let identifier = "preview-\(index)"
+            monitor.beginMonitoring(identifier)
+            monitor.endMonitoring(identifier)
+        }
+        XCTAssertLessThanOrEqual(monitor.getSummary().totalOperations, 8)
+        XCTAssertNil(monitor.getMetrics("preview-0"))
+        XCTAssertNotNil(monitor.getMetrics("preview-299"))
+        monitor.cleanupOldMetrics(maxAge: 0)
+        XCTAssertNotNil(monitor.endMonitoring("active"))
+        monitor.cleanupOldMetrics(maxAge: 0)
+        XCTAssertEqual(monitor.getSummary().totalOperations, 0)
+    }
+
+    func testQueuedCancellationEndsMonitoringWithoutSubmittingGPUWork() throws {
+        let context = HarbethContext.shared
+        let input = try makeSolidTexture(width: 4, height: 4, pixel: [8, 16, 32, 255])
+        let queue = context.renderOperationQueue
+        queue.isSuspended = true
+        defer { queue.isSuspended = false }
+        let monitor = context.performanceMonitor
+        monitor.clearAllMetrics()
+        let before = monitor.gpuWorkSnapshot().commandBufferCount
+        let cancelled = expectation(description: "取消只交付一次")
+        cancelled.assertForOverFulfill = true
+        let handle = ImageNode.texture(input).applying(C7Brightness(brightness: 0.1)).transmitFrame { result in
+            guard case .failure(.renderableTaskCancelled) = result else { return XCTFail("预期排队取消") }
+            cancelled.fulfill()
+        }
+        handle.cancel()
+        handle.cancel()
+        wait(for: [cancelled], timeout: 2)
+        XCTAssertEqual(handle.snapshot.state, .cancelled)
+        XCTAssertGreaterThan(monitor.getSummary().totalProcessingTime, 0)
+        XCTAssertEqual(monitor.gpuWorkSnapshot().commandBufferCount, before)
+        monitor.cleanupOldMetrics(maxAge: 0)
+        XCTAssertEqual(monitor.getSummary().totalOperations, 0)
+    }
+
+    func testLongLivedIdentifierKeepsRecentEventsAndErrorsInOrder() throws {
+        let monitor = PerformanceMonitor(enabled: true)
+        let identifier = "long-lived-observability"
+        monitor.beginMonitoring(identifier)
+        for index in 0..<300 {
+            monitor.recordTextureReuse(identifier, source: "texture-\(index)")
+        }
+        var metrics = try XCTUnwrap(monitor.getMetrics(identifier))
+        XCTAssertEqual(metrics.resourceEvents.count, 256)
+        XCTAssertEqual(metrics.resourceEvents.first, "reuse:texture-44")
+        XCTAssertEqual(metrics.resourceEvents.last, "reuse:texture-299")
+        for index in 0..<300 { metrics.appendError("error-\(index)") }
+        XCTAssertEqual(metrics.errorCount, 300)
+        XCTAssertEqual(metrics.errors.count, 256)
+        XCTAssertEqual(metrics.errors.first, "error-44")
+        XCTAssertEqual(metrics.errors.last, "error-299")
+        metrics.reset()
+        XCTAssertEqual(metrics.errorCount, 0)
+        XCTAssertTrue(metrics.errors.isEmpty)
+        XCTAssertTrue(metrics.resourceEvents.isEmpty)
+    }
+
     // MARK: - 测试 helper
 
     private func makeSolidTexture(width: Int, height: Int, pixel: [UInt8]) throws -> MTLTexture {

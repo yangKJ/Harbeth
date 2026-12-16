@@ -1898,6 +1898,7 @@ extension ImageNode: ImagePromise {
                 profile: profile,
                 derivative: derivative,
                 samplerDescriptor: activeSamplerDescriptor,
+                optimization: optimization,
                 sources: sources
             )
         case .edit, .cachePolicy, .samplerDescriptor:
@@ -2324,7 +2325,11 @@ extension ImageNode: ImagePromise {
         guard case .source(let source) = route.input.storage, case .texture(let texture) = source else { return nil }
         var size = C7Size(texture: texture)
         var components = ["texturePlan", source.descriptor.fingerprint, RenderExecutionCompiler.texturePlanningFingerprint(texture)]
-        if route.groups.count == 1, let filters = route.groups.first, let key = PointwiseFusionPlanner.layoutKey(filters) {
+        let ordered = route.groups.reversed()
+        let filters = route.groups.count == 1 ? route.groups[0] : ordered.flatMap { $0 }
+        if let key = PointwiseFusionPlanner.layoutKey(filters) {
+            // 同样的算子可以分成多组调用，保留分组边界以免复用另一张图的诊断。
+            components.append(ordered.map { String($0.count) }.joined(separator: ","))
             components.append(key)
             return (components.joined(separator: "|"), filters)
         }
@@ -2392,17 +2397,16 @@ extension ImageNode: ImagePromise {
     }
 
     func resolvedPrimarySource() throws -> ImageSource {
-        switch storage {
-        case .source(let source):
-            return source
-        case .filters(let input, _), .kernel(let input, _, _), .cachePolicy(let input, _), .samplerDescriptor(let input, _):
-            return try input.resolvedPrimarySource()
-        case .edit(let input, _, _):
-            return try input.resolvedPrimarySource()
-        case .transition(let recipe):
-            return recipe.from
-        case .layerComposite(let recipe):
-            return recipe.background
+        var node = self
+        while true {
+            switch node.storage {
+            case .source(let source): return source
+            case .transition(let recipe): return recipe.from
+            case .layerComposite(let recipe): return recipe.background
+            case .filters(let input, _), .kernel(let input, _, _), .edit(let input, _, _),
+                 .cachePolicy(let input, _), .samplerDescriptor(let input, _):
+                node = input
+            }
         }
     }
 

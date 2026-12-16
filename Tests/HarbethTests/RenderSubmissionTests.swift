@@ -196,6 +196,38 @@ final class RenderSubmissionTests: XCTestCase {
         XCTAssertEqual(discards.reasons, [.executionRecovery])
     }
 
+    func testCancelledRequestCannotUseBufferObtainedAfterWaiting() async throws {
+        let scheduler = ExecutionScheduler(device: try XCTUnwrap(MTLCreateSystemDefaultDevice()))
+        let entered = HarbethUncheckedTransfer(value: expectation(description: "进入命令缓冲申请"))
+        let finished = HarbethUncheckedTransfer(value: expectation(description: "结束申请"))
+        let gate = DispatchSemaphore(value: 0)
+        let created = BoolRecorder()
+        let discarded = DiscardRecorder()
+        let handle = scheduler.submit(
+            sourceIdentifier: "blocked-buffer",
+            policy: .independent,
+            execute: { submission in
+                let buffer = scheduler.makeCommandBuffer(identifier: submission.identifier) { queue in
+                    entered.value.fulfill()
+                    _ = gate.wait(timeout: .now() + 3)
+                    return queue.makeCommandBuffer()
+                }
+                created.value = buffer != nil
+                finished.value.fulfill()
+            },
+            onDiscard: { reason in
+                discarded.record(reason)
+                gate.signal()
+            }
+        )
+        await fulfillment(of: [entered.value], timeout: 2)
+        handle.cancel()
+        await fulfillment(of: [finished.value], timeout: 2)
+        XCTAssertEqual(discarded.reasons, [.callerCancelled])
+        XCTAssertEqual(handle.snapshot.state, .cancelled)
+        XCTAssertFalse(created.value)
+    }
+
     func testSupersedingCommitClaimedSubmissionSuppressesDeliveryExactlyOnce() async throws {
         guard let device = MTLCreateSystemDefaultDevice() else {
             throw XCTSkip("Metal device is unavailable in this environment.")

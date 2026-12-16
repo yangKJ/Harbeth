@@ -122,6 +122,101 @@ final class ExternalEncodingFailureTests: XCTestCase {
         aliasedFrame.lease?.release()
     }
 
+    func testExternalEightLayerCompositeMatchesPreparedPathAndUsesTwoTargets() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let size = (width: 17, height: 13)
+        let background = try NeighborhoodTestImage(width: size.width, height: size.height,
+                                                    format: .rgba16Float).texture
+        let mask = try NeighborhoodTestImage(width: size.width, height: size.height,
+                                              format: .rgba16Float, constant: 0.75).texture
+        let layers = try (0..<8).map { index -> ImageLayer in
+            let texture = try NeighborhoodTestImage(width: size.width, height: size.height,
+                                                     format: .rgba16Float).texture
+            return ImageLayer(
+                content: .texture(texture),
+                normalizedFrame: CGRect(x: 0, y: 0, width: 1, height: 1),
+                opacity: Float(0.35 + Double(index % 3) * 0.2),
+                mask: index.isMultiple(of: 2) ? MaskDescriptor(texture: mask, component: .red) : nil
+            )
+        }
+        let recipe = LayerCompositeRecipe(background: .texture(background), layers: layers)
+        let expected = try ImageNode.layerComposite(recipe).makeTexture(
+            profile: .stablePreview, derivative: recipe.derivative
+        )
+        let expectedBytes = try XCTUnwrap(expected.c7.rawBytes(maximumBytes: size.width * size.height * 8))
+        let ledger = RenderResourceLedger()
+        let command = try XCTUnwrap(device.makeCommandQueue()?.makeCommandBuffer())
+        let frame = try RenderResourceObservationScope.withLedger(ledger) {
+            try ImageNode.layerComposite(recipe).encodeFrame(
+                into: command, inputColorSpace: .sRGB, workingColorSpace: .sRGB,
+                pixelFormat: .rgba16Float, profile: .stablePreview, alphaType: .premultiplied,
+                destinationTexture: nil
+            )
+        }
+        complete(command)
+        XCTAssertEqual(try XCTUnwrap(frame.texture.c7.rawBytes(maximumBytes: expectedBytes.count)), expectedBytes)
+        XCTAssertNotNil(frame.lease)
+        frame.lease?.release()
+        let observation = ledger.snapshot()
+        XCTAssertEqual(observation.textureRequestCount, 2)
+        XCTAssertEqual(try XCTUnwrap(observation.peakLiveTextureBytes), frame.texture.allocatedSize * 2)
+    }
+
+    func testExternalLayerOrderMatchesIndependentPremultipliedSourceOver() throws {
+        let black = try pixel([0, 0, 0, 1])
+        let red = try pixel([0.5, 0, 0, 0.5])
+        let green = try pixel([0, 0.25, 0, 0.25])
+        let mask = MaskDescriptor(texture: try pixel([0.5, 0, 0, 1]), component: .red)
+        let recipe = LayerCompositeRecipe(background: .texture(black), layers: [
+            ImageLayer(content: .texture(red), opacity: 0.5),
+            ImageLayer(content: .texture(green), mask: mask),
+            ImageLayer(content: .texture(red), compositingMask: mask)
+        ])
+        let command = try XCTUnwrap(black.device.makeCommandQueue()?.makeCommandBuffer())
+        let result = try ImageNode.layerComposite(recipe).encodeFrame(
+            into: command, inputColorSpace: .sRGB, workingColorSpace: .sRGB, alphaType: .premultiplied
+        )
+        complete(command)
+        // 三次有效覆盖率分别为 1/4、1/8、1/4。后层按未覆盖比例衰减已有颜色。
+        let expected: [Float] = [0.25 + 0.25 * 0.875 * 0.75, 0.125 * 0.75, 0, 1]
+        let pixels = try NeighborhoodTestImage.read(result.texture)
+        for (index, value) in pixels.enumerated() { XCTAssertEqual(value, expected[index % 4], accuracy: 0.001) }
+    }
+
+    func testExternalEncodingRejectsNonTrivialRasterLayer() throws {
+        let texture = try NeighborhoodTestImage(width: 17, height: 13, format: .rgba16Float).texture
+        let recipe = LayerCompositeRecipe(
+            background: .texture(texture),
+            layers: [ImageLayer(content: .texture(texture), rasterSampleCount: 2)]
+        )
+        let command = try XCTUnwrap(texture.device.makeCommandQueue()?.makeCommandBuffer())
+        XCTAssertThrowsError(try ImageNode.layerComposite(recipe).encodeFrame(
+            into: command, inputColorSpace: .sRGB, workingColorSpace: .sRGB,
+            pixelFormat: .rgba16Float, profile: .stablePreview, alphaType: .premultiplied
+        )) { error in
+            guard case HarbethError.configurationInvalid = error else { return XCTFail("应明确拒绝不支持的栅格图层") }
+        }
+        complete(command)
+    }
+
+    func testSharedEncodingContextDoesNotReplayPreviousCustomFilterInstance() throws {
+        let texture = try pixel([0.3, 0.1, 0.1, 1])
+        let context = ImageNodeEncodingContext()
+        let queue = try XCTUnwrap(texture.device.makeCommandQueue())
+        let a = RecordingBlit(), b = RecordingBlit()
+        for filter in [a, b] {
+            let command = try XCTUnwrap(queue.makeCommandBuffer())
+            let frame = try ImageNode.texture(texture).applying(filter).encodeFrame(
+                into: command, inputColorSpace: .sRGB, workingColorSpace: .sRGB,
+                context: context, identifier: "custom-blit"
+            )
+            withExtendedLifetime(frame) { complete(command) }
+        }
+        XCTAssertEqual(a.encodes, 1)
+        XCTAssertEqual(b.encodes, 1)
+        XCTAssertEqual(context.reuseStatistics.boundPrograms, 0)
+    }
+
     private func pixel(_ value: [Float]) throws -> MTLTexture {
         try NeighborhoodTestImage.make(width: 17, height: 13, values: Array(repeating: value, count: 221).flatMap { $0 })
     }
@@ -147,5 +242,15 @@ private struct EncodingFailure: C7FilterProtocol, BlitProtocol {
     func encode(commandBuffer: MTLCommandBuffer, textures: [MTLTexture]) throws -> MTLTexture {
         if afterEncoding { _ = try PipelineIdentityFilter().encode(commandBuffer: commandBuffer, textures: textures) }
         throw HarbethError.configurationInvalid("受控阶段失败")
+    }
+}
+
+private final class RecordingBlit: C7FilterProtocol, BlitProtocol {
+    var encodes = 0
+    var modifier: ModifierEnum { .blit }
+
+    func encode(commandBuffer: MTLCommandBuffer, textures: [MTLTexture]) throws -> MTLTexture {
+        encodes += 1
+        return try PipelineIdentityFilter().encode(commandBuffer: commandBuffer, textures: textures)
     }
 }

@@ -33,6 +33,7 @@ final class PerformanceMonitor: @unchecked Sendable {
     private var cleanupTimer: DispatchSourceTimer?
     private var configuration = Configuration()
     private var pendingGPUOperations: [String: Int] = [:]
+    private var activeIdentifiers: Set<String> = []
     private var completedCommandBufferCount = 0
     private var completedGPUTimeNanoseconds: UInt64 = 0
 
@@ -113,6 +114,8 @@ final class PerformanceMonitor: @unchecked Sendable {
         guard isEnabled else { return Metrics() }
         let metrics = Metrics(startTime: CACurrentMediaTime())
         cacheLock.lock()
+        if metricsCache[identifier] == nil { makeRoomLocked() }
+        activeIdentifiers.insert(identifier)
         metricsCache[identifier] = metrics
         pendingGPUOperations[identifier] = 0
         cacheLock.unlock()
@@ -123,13 +126,17 @@ final class PerformanceMonitor: @unchecked Sendable {
     func endMonitoring(_ identifier: String) -> Metrics? {
         guard isEnabled else { return nil }
         cacheLock.lock()
-        defer { cacheLock.unlock() }
-        guard var metrics = metricsCache[identifier] else { return nil }
-        metrics.endTime = CACurrentMediaTime()
-        metricsCache[identifier] = metrics
-        if pendingGPUOperations[identifier] == 0 {
-            logMetrics(metrics, for: identifier, isFinal: true)
+        guard var metrics = metricsCache[identifier] else {
+            cacheLock.unlock()
+            return nil
         }
+        metrics.endTime = CACurrentMediaTime()
+        activeIdentifiers.remove(identifier)
+        metricsCache[identifier] = metrics
+        let shouldLog = pendingGPUOperations[identifier] == 0
+        let logConfiguration = configuration
+        cacheLock.unlock()
+        if shouldLog { logMetrics(metrics, for: identifier, configuration: logConfiguration, isFinal: true) }
         return metrics
     }
 
@@ -150,7 +157,7 @@ final class PerformanceMonitor: @unchecked Sendable {
         cacheLock.lock()
         defer { cacheLock.unlock() }
         initializeMetricsIfNeeded(identifier)
-        metricsCache[identifier]?.resourceEvents.append("reuse:\(source)")
+        metricsCache[identifier]?.appendResourceEvent("reuse:\(source)")
     }
 
     func recordPipelineCacheLookup(_ identifier: String, hit: Bool) {
@@ -199,7 +206,7 @@ final class PerformanceMonitor: @unchecked Sendable {
         defer { cacheLock.unlock() }
         initializeMetricsIfNeeded(identifier)
         metricsCache[identifier]?.pixelFormatConversions += 1
-        metricsCache[identifier]?.resourceEvents.append("pixelFormat:\(from.rawValue)->\(to.rawValue)")
+        metricsCache[identifier]?.appendResourceEvent("pixelFormat:\(from.rawValue)->\(to.rawValue)")
     }
 
     func recordAlphaConversion(_ identifier: String, contract: ImageAlphaContract) {
@@ -208,7 +215,7 @@ final class PerformanceMonitor: @unchecked Sendable {
         defer { cacheLock.unlock() }
         initializeMetricsIfNeeded(identifier)
         metricsCache[identifier]?.alphaConversions += 1
-        metricsCache[identifier]?.resourceEvents.append("alpha:\(contract)")
+        metricsCache[identifier]?.appendResourceEvent("alpha:\(contract)")
     }
 
     func recordColorConversion(_ identifier: String, contract: ImageColorSpaceContract) {
@@ -217,7 +224,7 @@ final class PerformanceMonitor: @unchecked Sendable {
         defer { cacheLock.unlock() }
         initializeMetricsIfNeeded(identifier)
         metricsCache[identifier]?.colorConversions += 1
-        metricsCache[identifier]?.resourceEvents.append("color:\(contract.name)")
+        metricsCache[identifier]?.appendResourceEvent("color:\(contract.name)")
     }
 
     func recordRenderTargetCreation(_ identifier: String) {
@@ -235,7 +242,9 @@ final class PerformanceMonitor: @unchecked Sendable {
         initializeMetricsIfNeeded(identifier)
         metricsCache[identifier]?.optimizerDecisionCount += plan.decisions.count
         metricsCache[identifier]?.textureLifecycleDecisionCount += plan.lifecycleDecisions.count
-        metricsCache[identifier]?.resourceEvents.append(contentsOf: plan.decisions.map { "optimizer:\($0)" })
+        for decision in plan.decisions {
+            metricsCache[identifier]?.appendResourceEvent("optimizer:\(decision)")
+        }
     }
 
     func recordPreviewHostStrategy(_ identifier: String, strategy: PreviewHostStrategy) {
@@ -251,7 +260,7 @@ final class PerformanceMonitor: @unchecked Sendable {
         case .sampleBufferRematerializedHost:
             metricsCache[identifier]?.previewHostRematerializedStrategyCount += 1
         }
-        metricsCache[identifier]?.resourceEvents.append("previewHostExecution:strategy:\(strategy.rawValue)")
+        metricsCache[identifier]?.appendResourceEvent("previewHostExecution:strategy:\(strategy.rawValue)")
     }
 
     func recordPreviewHostEnqueue(_ identifier: String) {
@@ -268,7 +277,7 @@ final class PerformanceMonitor: @unchecked Sendable {
         defer { cacheLock.unlock() }
         initializeMetricsIfNeeded(identifier)
         metricsCache[identifier]?.previewHostRecoveryCount += 1
-        metricsCache[identifier]?.resourceEvents.append("previewHostExecution:recovery:flush")
+        metricsCache[identifier]?.appendResourceEvent("previewHostExecution:recovery:flush")
     }
 
     func recordPreviewHostFallbackToMetal(_ identifier: String) {
@@ -277,7 +286,7 @@ final class PerformanceMonitor: @unchecked Sendable {
         defer { cacheLock.unlock() }
         initializeMetricsIfNeeded(identifier)
         metricsCache[identifier]?.previewHostFallbackCount += 1
-        metricsCache[identifier]?.resourceEvents.append("previewHostExecution:fallback:metal")
+        metricsCache[identifier]?.appendResourceEvent("previewHostExecution:fallback:metal")
     }
 
     func recordPreviewHostPredictionDrift(_ identifier: String, predicted: PreviewHostStrategy, actual: PreviewHostStrategy) {
@@ -286,7 +295,7 @@ final class PerformanceMonitor: @unchecked Sendable {
         defer { cacheLock.unlock() }
         initializeMetricsIfNeeded(identifier)
         metricsCache[identifier]?.previewHostPredictionDriftCount += 1
-        metricsCache[identifier]?.resourceEvents.append("previewHostExecution:drift:\(predicted.rawValue)->\(actual.rawValue)")
+        metricsCache[identifier]?.appendResourceEvent("previewHostExecution:drift:\(predicted.rawValue)->\(actual.rawValue)")
     }
 
     func recordPreviewHostVisibilityPause(_ identifier: String) {
@@ -295,7 +304,7 @@ final class PerformanceMonitor: @unchecked Sendable {
         defer { cacheLock.unlock() }
         initializeMetricsIfNeeded(identifier)
         metricsCache[identifier]?.previewHostVisibilityPauseCount += 1
-        metricsCache[identifier]?.resourceEvents.append("previewHostLifecycle:visibilityPause")
+        metricsCache[identifier]?.appendResourceEvent("previewHostLifecycle:visibilityPause")
     }
 
     func recordPreviewHostVisibilityResume(_ identifier: String) {
@@ -304,7 +313,7 @@ final class PerformanceMonitor: @unchecked Sendable {
         defer { cacheLock.unlock() }
         initializeMetricsIfNeeded(identifier)
         metricsCache[identifier]?.previewHostVisibilityResumeCount += 1
-        metricsCache[identifier]?.resourceEvents.append("previewHostLifecycle:visibilityResume")
+        metricsCache[identifier]?.appendResourceEvent("previewHostLifecycle:visibilityResume")
     }
 
     func recordPreviewHostLifecyclePause(_ identifier: String, reason: PreviewHostSuspensionReason) {
@@ -313,7 +322,7 @@ final class PerformanceMonitor: @unchecked Sendable {
         defer { cacheLock.unlock() }
         initializeMetricsIfNeeded(identifier)
         metricsCache[identifier]?.previewHostLifecyclePauseCount += 1
-        metricsCache[identifier]?.resourceEvents.append("previewHostLifecycle:pause:\(reason.rawValue)")
+        metricsCache[identifier]?.appendResourceEvent("previewHostLifecycle:pause:\(reason.rawValue)")
     }
 
     func recordPreviewHostLifecycleResume(_ identifier: String) {
@@ -322,7 +331,7 @@ final class PerformanceMonitor: @unchecked Sendable {
         defer { cacheLock.unlock() }
         initializeMetricsIfNeeded(identifier)
         metricsCache[identifier]?.previewHostLifecycleResumeCount += 1
-        metricsCache[identifier]?.resourceEvents.append("previewHostLifecycle:resume")
+        metricsCache[identifier]?.appendResourceEvent("previewHostLifecycle:resume")
     }
 
     func recordPreviewHostFailure(_ identifier: String, reason: PreviewHostFailureReason) {
@@ -331,7 +340,7 @@ final class PerformanceMonitor: @unchecked Sendable {
         defer { cacheLock.unlock() }
         initializeMetricsIfNeeded(identifier)
         metricsCache[identifier]?.previewHostFailureCount += 1
-        metricsCache[identifier]?.resourceEvents.append("previewHostFailure:\(reason.rawValue)")
+        metricsCache[identifier]?.appendResourceEvent("previewHostFailure:\(reason.rawValue)")
     }
 
     func recordPreviewHostExecution(_ identifier: String, report: PreviewHostExecutionReport) {
@@ -350,7 +359,7 @@ final class PerformanceMonitor: @unchecked Sendable {
         metricsCache[identifier]?.previewHostVisibilityResumeCount = report.visibilityResumeCount
         metricsCache[identifier]?.previewHostEnqueueCount = report.enqueueCount
         metricsCache[identifier]?.previewHostFailureCount = report.failureCountsByReason.values.reduce(0, +)
-        metricsCache[identifier]?.resourceEvents.append(
+        metricsCache[identifier]?.appendResourceEvent(
             "previewHostExecution:state=\(report.state):actual=\(report.actualResolvedHostStrategy):backing=\(report.actualBackingKind):payload=\(report.payloadMode)"
         )
     }
@@ -362,7 +371,7 @@ final class PerformanceMonitor: @unchecked Sendable {
         initializeMetricsIfNeeded(identifier)
         metricsCache[identifier]?.previewHostSuspendedHostCount = snapshot.suspendedHostCount
         metricsCache[identifier]?.previewHostMaxConcurrentSampleBufferHostCount = snapshot.maxConcurrentSampleBufferHosts
-        metricsCache[identifier]?.resourceEvents.append(
+        metricsCache[identifier]?.appendResourceEvent(
             "previewHostFleet:active=\(snapshot.activeHostCount):sampleBuffer=\(snapshot.activeSampleBufferHostCount):suspended=\(snapshot.suspendedHostCount):fallback=\(snapshot.fallbackHostCount)"
         )
     }
@@ -375,7 +384,7 @@ final class PerformanceMonitor: @unchecked Sendable {
         metricsCache[identifier]?.previewHostActiveLeaseCount = snapshot.activeLeaseCount
         metricsCache[identifier]?.previewHostPooledLayerCount = snapshot.pooledLayerCount
         metricsCache[identifier]?.previewHostPoolReuseCount = snapshot.totalReuseCount
-        metricsCache[identifier]?.resourceEvents.append(
+        metricsCache[identifier]?.appendResourceEvent(
             "previewHostPool:active=\(snapshot.activeLeaseCount):pooled=\(snapshot.pooledLayerCount):reuse=\(snapshot.totalReuseCount)"
         )
     }
@@ -401,21 +410,22 @@ final class PerformanceMonitor: @unchecked Sendable {
 
     func recordError(_ identifier: String, error: Error) {
         guard isEnabled else { return }
+        let description = error.localizedDescription
+        let diagnosticCode = error.harbethDiagnosticCode
+        let diagnosticMetadata = error.harbethDiagnosticMetadata.merging(["operation": identifier]) { current, _ in current }
         cacheLock.lock()
-        defer { cacheLock.unlock() }
         initializeMetricsIfNeeded(identifier)
-        metricsCache[identifier]?.errors.append(error.localizedDescription)
-        if configuration.logLevel >= .error {
-            HarbethLogger.log(
-                .error,
-                category: "performance",
-                code: error.harbethDiagnosticCode,
-                outcome: .failed,
-                metadata: error.harbethDiagnosticMetadata.merging(["operation": identifier]) { current, _ in current },
-                correlationID: identifier,
-                message: error.localizedDescription
-            )
-        }
+        metricsCache[identifier]?.appendError(description)
+        cacheLock.unlock()
+        HarbethLogger.log(
+            .error,
+            category: "performance",
+            code: diagnosticCode,
+            outcome: .failed,
+            metadata: diagnosticMetadata,
+            correlationID: identifier,
+            message: description
+        )
     }
 
     func beginGPUOperation(_ identifier: String) {
@@ -446,9 +456,10 @@ final class PerformanceMonitor: @unchecked Sendable {
         pendingGPUOperations[identifier] = pendingCount
         let metrics = metricsCache[identifier]
         let shouldLog = pendingCount == 0 && (metrics?.endTime ?? 0) > 0
+        let logConfiguration = configuration
         cacheLock.unlock()
         if shouldLog, let metrics {
-            logMetrics(metrics, for: identifier, isFinal: true)
+            logMetrics(metrics, for: identifier, configuration: logConfiguration, isFinal: true)
         }
     }
 
@@ -468,18 +479,29 @@ final class PerformanceMonitor: @unchecked Sendable {
         let now = CACurrentMediaTime()
         cacheLock.lock()
         defer { cacheLock.unlock() }
-        metricsCache = metricsCache.filter { _, metrics in
+        metricsCache = metricsCache.filter { identifier, metrics in
             let endTime = metrics.endTime > 0 ? metrics.endTime : metrics.startTime
-            return (now - endTime) < maxAge
+            return isActiveLocked(identifier) || (now - endTime) < maxAge
         }
-        pendingGPUOperations = pendingGPUOperations.filter { metricsCache.keys.contains($0.key) }
-        if metricsCache.count > configuration.maxStoredMetrics {
-            let sorted = metricsCache.sorted { $0.value.startTime < $1.value.startTime }
-            let keysToRemove = sorted.prefix(metricsCache.count - configuration.maxStoredMetrics).map { $0.key }
-            for key in keysToRemove {
-                metricsCache.removeValue(forKey: key)
-                pendingGPUOperations.removeValue(forKey: key)
-            }
+        pendingGPUOperations = pendingGPUOperations.filter { metricsCache[$0.key] != nil }
+        makeRoomLocked(incoming: 0)
+    }
+
+    private func isActiveLocked(_ identifier: String) -> Bool {
+        activeIdentifiers.contains(identifier) || (pendingGPUOperations[identifier] ?? 0) > 0
+    }
+
+    /// 实时提交可能每帧产生新标识。达到上限时批量清出旧记录，不等数分钟后的定时清理。
+    private func makeRoomLocked(incoming: Int = 1) {
+        let limit = max(1, configuration.maxStoredMetrics)
+        let overflow = metricsCache.count + incoming - limit
+        guard overflow > 0 else { return }
+        let candidates = metricsCache.compactMap { key, value -> (String, TimeInterval)? in
+            isActiveLocked(key) ? nil : (key, max(value.startTime, value.endTime))
+        }.sorted { $0.1 < $1.1 }
+        for (key, _) in candidates.prefix(max(overflow, limit / 4)) {
+            metricsCache.removeValue(forKey: key)
+            pendingGPUOperations.removeValue(forKey: key)
         }
     }
 
@@ -488,6 +510,7 @@ final class PerformanceMonitor: @unchecked Sendable {
         defer { cacheLock.unlock() }
         metricsCache.removeAll()
         pendingGPUOperations.removeAll()
+        activeIdentifiers.removeAll()
     }
 
     func getSummary() -> Summary {
@@ -537,7 +560,7 @@ final class PerformanceMonitor: @unchecked Sendable {
             summary.totalFilters += metrics.filterProcessingTimes.count
             summary.totalMemoryAllocated += metrics.totalMemoryAllocated
             summary.peakMemoryAllocation = max(summary.peakMemoryAllocation, metrics.peakMemoryAllocation)
-            summary.totalErrors += metrics.errors.count
+            summary.totalErrors += metrics.errorCount
             if metrics.totalProcessingTime > summary.longestOperationTime {
                 summary.longestOperationTime = metrics.totalProcessingTime
             }
@@ -560,12 +583,13 @@ final class PerformanceMonitor: @unchecked Sendable {
 
     private func initializeMetricsIfNeeded(_ identifier: String) {
         if metricsCache[identifier] == nil {
+            makeRoomLocked()
             metricsCache[identifier] = Metrics(startTime: CACurrentMediaTime())
             pendingGPUOperations[identifier] = 0
         }
     }
 
-    private func logMetrics(_ metrics: Metrics, for identifier: String, isFinal: Bool = false) {
+    private func logMetrics(_ metrics: Metrics, for identifier: String, configuration: Configuration, isFinal: Bool = false) {
         guard configuration.logLevel >= .info else { return }
         let totalTimeStr = String(format: "%.3f", metrics.totalProcessingTime * 1000)
         let cpuTimeStr = String(format: "%.3f", metrics.cpuTime * 1000)
@@ -598,7 +622,7 @@ final class PerformanceMonitor: @unchecked Sendable {
                 \(identifier):
                 Total Time: \(totalTimeStr)ms | CPU Time: \(cpuTimeStr)ms | GPU Time: \(gpuTimeStr)ms
                 GPU Utilization: \(gpuUtilizationStr)% | Texture Hit Rate: \(texHit)% | Pipeline Hit Rate: \(pipelineHit)%
-                Memory Allocated: \(memAlloc) MB | Largest Allocation: \(peakMem) MB | Errors: \(metrics.errors.count)\(filterStr)
+                Memory Allocated: \(memAlloc) MB | Largest Allocation: \(peakMem) MB | Errors: \(metrics.errorCount)\(filterStr)
                 """
         )
         if isFinal && configuration.logLevel >= .warning {
@@ -770,8 +794,47 @@ extension PerformanceMonitor {
         var filterProcessingTimes: [String: TimeInterval] = [:]
         var totalMemoryAllocated: Int = 0
         var peakMemoryAllocation: Int = 0
-        var errors: [String] = []
-        var resourceEvents: [String] = []
+        // 计数保留本次会话的累计值，详细记录只按发生顺序导出最近 256 条。
+        private struct EventBuffer {
+            private static let limit = 256
+            var storage: [String] = []
+            var head = 0
+
+            mutating func append(_ value: String) {
+                if storage.count < Self.limit {
+                    storage.append(value)
+                } else {
+                    storage[head] = value
+                    head = (head + 1) % Self.limit
+                }
+            }
+
+            var recent: [String] {
+                guard storage.count == Self.limit, head > 0 else { return storage }
+                return Array(storage[head...]) + Array(storage[..<head])
+            }
+
+            mutating func removeAll() {
+                storage.removeAll()
+                head = 0
+            }
+        }
+
+        private var errorBuffer = EventBuffer()
+        private var resourceEventBuffer = EventBuffer()
+        private(set) var errorCount = 0
+
+        var errors: [String] { errorBuffer.recent }
+        var resourceEvents: [String] { resourceEventBuffer.recent }
+
+        mutating func appendError(_ error: String) {
+            errorCount += 1
+            errorBuffer.append(error)
+        }
+
+        mutating func appendResourceEvent(_ event: String) {
+            resourceEventBuffer.append(event)
+        }
 
         init(startTime: TimeInterval = CACurrentMediaTime()) {
             self.startTime = startTime
@@ -818,8 +881,9 @@ extension PerformanceMonitor {
             filterProcessingTimes.removeAll()
             totalMemoryAllocated = 0
             peakMemoryAllocation = 0
-            errors.removeAll()
-            resourceEvents.removeAll()
+            errorBuffer.removeAll()
+            resourceEventBuffer.removeAll()
+            errorCount = 0
         }
 
         var slowestFilter: (name: String, time: TimeInterval)? {

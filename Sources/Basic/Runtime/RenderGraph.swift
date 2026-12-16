@@ -1613,6 +1613,14 @@ enum GraphCompiler {
     }
 
     fileprivate static func parameterSummary(for filter: C7FilterProtocol) -> [String: String] {
+        if let layer = filter as? LayerComposite, let identity = layer.kernelConfigurationIdentity {
+            return [
+                "layer": identity, "normalizedFrame": String(describing: layer.normalizedFrame),
+                "contentRegion": String(describing: layer.contentRegion), "opacity": String(layer.opacity),
+                "blendMode": String(describing: layer.blendMode), "cornerRadius": String(layer.cornerRadius),
+                "cornerCurve": String(describing: layer.cornerCurve), "tintColor": String(describing: layer.tintColor)
+            ]
+        }
         var summary = filter.parameterDescription
             .mapValues { value in
                 if filter is C7Blend, let texture = value as? MTLTexture {

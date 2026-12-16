@@ -102,6 +102,41 @@ final class MaskSemanticIdentityTests: XCTestCase {
         XCTAssertNotEqual(layer().fingerprint, layer(opacity: 0.50004).fingerprint)
     }
 
+    func testReplacingCompositeRecipeUpdatesLayerIdentityAndPersistentPixels() throws {
+        let black = try image([0, 0, 0, 1]), white = try image([1, 1, 1, 1])
+        let off = MaskCompositeRecipe(baseMask: MaskDescriptor(texture: black, component: .red))
+        let on = MaskCompositeRecipe(baseMask: MaskDescriptor(texture: white, component: .red))
+        for key in [\ImageLayer.maskRecipe, \ImageLayer.compositingMaskRecipe] {
+            var layer = ImageLayer(content: .texture(white))
+            layer[keyPath: key] = off
+            let a = ImageNode.layerComposite(.init(background: .texture(black), layers: [layer]))
+            layer[keyPath: key] = on
+            let b = ImageNode.layerComposite(.init(background: .texture(black), layers: [layer]))
+            XCTAssertNotEqual(a.resolutionFingerprint(), b.resolutionFingerprint())
+            try assertCache(a, b)
+            XCTAssertEqual(try NeighborhoodTestImage.read(b.withCachePolicy(.persistent).makeTexture()), [1, 1, 1, 1])
+            layer[keyPath: key] = nil
+            XCTAssertFalse(layer.hasMask)
+        }
+    }
+
+    func testLayerPlanningDoesNotRenderMaskBeforeBudgetAdmission() throws {
+        let base = try image([0, 0, 0, 1])
+        let foreground = try image([0.3, 0.1, 0.2, 1])
+        let counter = MaskCallCounter()
+        let custom = CountedMask(texture: try image([1, 1, 1, 1]), counter: counter)
+        let node = ImageNode.layerComposite(.init(
+            background: .texture(base), layers: [ImageLayer(content: .texture(foreground), mask: custom)]
+        ))
+        _ = try node.makeDiagnostics()
+        let request = try node.makeRenderRequest()
+        XCTAssertEqual(counter.value, 0)
+        XCTAssertThrowsError(try request.withResourceBudget(.init(maximumStageCount: 0)).renderTexture())
+        XCTAssertEqual(counter.value, 0)
+        _ = try request.renderTexture()
+        XCTAssertEqual(counter.value, 1)
+    }
+
     func testImmutableInitialMaskIsReusedOnceAndExposureInvalidatesReuse() throws {
         let size = C7Size(width: 8, height: 6)
         let gradient = MaskGradientRecipe(size: size, kind: .linear(startPoint: .zero, endPoint: .init(x: 1, y: 0)))

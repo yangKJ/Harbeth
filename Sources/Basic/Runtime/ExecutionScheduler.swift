@@ -112,65 +112,62 @@ final class ExecutionScheduler: @unchecked Sendable {
             onDiscard: onDiscard
         )
 
-        let registration = lock.withLock { () -> (OperationQueue?, String?, Bool) in
+        let registration = lock.withLock { () -> (queue: OperationQueue?, superseded: SubmissionRecord?) in
             guard generation == generationStorage,
                   executionSnapshot.commandQueue === commandQueueStorage,
                   executionSnapshot.operationQueue === operationQueueStorage else {
-                return (nil, nil, true)
+                return (nil, nil)
             }
-            let supersededIdentifier = scopeIdentifier.flatMap { latestSubmissionByScope[$0] }
+            // 注册与撤销旧提交共享同一临界区，旧请求不能在两者之间抢先交付。
+            let superseded = scopeIdentifier.flatMap { latestSubmissionByScope[$0] }.flatMap {
+                removeSubmissionLocked(identifier: $0, reason: .superseded)
+            }
             submissions[identifier] = record
             if let scopeIdentifier {
                 latestSubmissionByScope[scopeIdentifier] = identifier
             }
-            return (executionSnapshot.operationQueue, supersededIdentifier, false)
+            return (executionSnapshot.operationQueue, superseded)
         }
 
         let handle = RenderSubmissionHandle(state: state) { [weak self] in
             self?.discardSubmission(identifier: identifier, reason: .callerCancelled)
         }
 
-        if registration.2 {
+        guard let queue = registration.queue else {
             state.update(state: .discarded, discardReason: .executionRecovery)
             onDiscard(.executionRecovery)
             return handle
         }
 
-        if let supersededIdentifier = registration.1 {
-            discardSubmission(identifier: supersededIdentifier, reason: .superseded)
-        }
-        registration.0?.addOperation(operation)
+        registration.superseded?.operation.cancel()
+        registration.superseded?.onDiscard(.superseded)
+        queue.addOperation(operation)
 
         return handle
     }
 
     private func beginSubmission(identifier: String) -> Bool {
-        let result = lock.withLock { () -> (Bool, SubmissionRecord?) in
-            guard let record = submissions[identifier] else { return (false, nil) }
-            guard record.executionGeneration == generationStorage else {
-                return (false, record)
-            }
+        lock.withLock {
+            guard let record = submissions[identifier], record.executionGeneration == generationStorage else { return false }
             record.phase = .executing
             record.state.update(state: .executing)
-            return (true, nil)
+            return true
         }
-        if let staleRecord = result.1 {
-            discardSubmission(record: staleRecord, identifier: identifier, reason: .executionRecovery)
-        }
-        return result.0
     }
 
     func isSubmissionActive(identifier: String) -> Bool {
         lock.withLock { submissions[identifier] != nil }
     }
 
-    func makeCommandBuffer(identifier: String) -> MTLCommandBuffer? {
-        lock.withLock {
-            guard let record = submissions[identifier],
-                  record.phase == .executing else {
-                return nil
-            }
-            return record.commandQueue.makeCommandBuffer()
+    func makeCommandBuffer(
+        identifier: String,
+        create: (MTLCommandQueue) -> MTLCommandBuffer? = { $0.makeCommandBuffer() }
+    ) -> MTLCommandBuffer? {
+        let active = lock.withLock { submissions[identifier].flatMap { $0.phase == .executing ? $0 : nil } }
+        // 队列容量耗尽时申请可能阻塞。等待期间允许取消、替换与恢复，返回后再次核对提交权。
+        guard let active, let buffer = create(active.commandQueue) else { return nil }
+        return lock.withLock {
+            submissions[identifier] === active && active.phase == .executing ? buffer : nil
         }
     }
 
@@ -204,28 +201,18 @@ final class ExecutionScheduler: @unchecked Sendable {
     }
 
     private func discardSubmission(identifier: String, reason: RenderSubmissionDiscardReason) {
-        let record = lock.withLock { submissions[identifier] }
-        guard let record else { return }
-        discardSubmission(record: record, identifier: identifier, reason: reason)
+        let record = lock.withLock { removeSubmissionLocked(identifier: identifier, reason: reason) }
+        record?.operation.cancel()
+        record?.onDiscard(reason)
     }
 
-    private func discardSubmission(
-        record: SubmissionRecord,
-        identifier: String,
-        reason: RenderSubmissionDiscardReason
-    ) {
-        let removed = lock.withLock { () -> Bool in
-            guard submissions.removeValue(forKey: identifier) != nil else { return false }
-            if let scopeIdentifier = record.scopeIdentifier,
-               latestSubmissionByScope[scopeIdentifier] == identifier {
-                latestSubmissionByScope.removeValue(forKey: scopeIdentifier)
-            }
-            let state: RenderSubmissionState = reason == .callerCancelled ? .cancelled : .discarded
-            record.state.update(state: state, discardReason: reason)
-            record.operation.cancel()
-            return true
+    private func removeSubmissionLocked(identifier: String, reason: RenderSubmissionDiscardReason) -> SubmissionRecord? {
+        guard let record = submissions.removeValue(forKey: identifier) else { return nil }
+        if let scope = record.scopeIdentifier, latestSubmissionByScope[scope] == identifier {
+            latestSubmissionByScope.removeValue(forKey: scope)
         }
-        if removed { record.onDiscard(reason) }
+        record.state.update(state: reason == .callerCancelled ? .cancelled : .discarded, discardReason: reason)
+        return record
     }
 
     @discardableResult
@@ -234,16 +221,17 @@ final class ExecutionScheduler: @unchecked Sendable {
             return generation
         }
         let replacementOperations = Self.makeOperationQueue(maxConcurrentOperationCount)
-        let recovery = lock.withLock { () -> (UInt64, [SubmissionRecord]) in
-            operationQueueStorage.cancelAllOperations()
+        let recovery = lock.withLock { () -> (UInt64, [SubmissionRecord], OperationQueue) in
+            let previousQueue = operationQueueStorage
             let activeSubmissions = Array(submissions.values)
             submissions.removeAll()
             latestSubmissionByScope.removeAll()
             commandQueueStorage = replacementQueue
             operationQueueStorage = replacementOperations
             generationStorage &+= 1
-            return (generationStorage, activeSubmissions)
+            return (generationStorage, activeSubmissions, previousQueue)
         }
+        recovery.2.cancelAllOperations()
         recovery.1.forEach { record in
             record.state.update(state: .discarded, discardReason: .executionRecovery)
             record.operation.cancel()
