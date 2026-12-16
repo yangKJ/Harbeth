@@ -278,6 +278,71 @@ final class RegionalProcessingContractTests: XCTestCase {
         }
     }
 
+    func testPointwiseDualInputCanReverseOutputWriteRegion() throws {
+        let output = try TextureRegionContext(
+            logicalExtent: CGRect(x: 0, y: 0, width: 100, height: 80),
+            readRegion: CGRect(x: 10, y: 12, width: 30, height: 20),
+            writeRegion: CGRect(x: 14, y: 16, width: 12, height: 8),
+            globalOrigin: CGPoint(x: 10, y: 12)
+        )
+        let input = try output.inputReadContext(
+            forInputLogicalExtent: output.logicalExtent,
+            footprint: .point
+        )
+        XCTAssertEqual(input.readRegion, output.writeRegion)
+        XCTAssertEqual(input.writeRegion, output.writeRegion)
+        XCTAssertEqual(input.globalOrigin, output.globalOrigin)
+    }
+
+    func testInputReadContextRejectsDifferentInputExtentAndUnknownMapping() throws {
+        let output = try TextureRegionContext(logicalSize: C7Size(width: 32, height: 24))
+        XCTAssertThrowsError(try output.inputReadContext(
+            forInputLogicalExtent: CGRect(x: 0, y: 0, width: 16, height: 24), footprint: .point
+        ))
+        XCTAssertThrowsError(try output.inputReadContext(
+            forInputLogicalExtent: output.logicalExtent, footprint: .dynamic
+        ))
+        XCTAssertThrowsError(try output.inputReadContext(
+            forInputLogicalExtent: output.logicalExtent, footprint: .global
+        ))
+    }
+
+    func testBlendInputReadContextsRequireEqualFullCanvas() throws {
+        let texture = try makePatternTexture(width: 12, height: 8)
+        let output = try TextureRegionContext(logicalSize: C7Size(width: 12, height: 8))
+        let contexts = try C7Blend(with: .sourceOver, blendTexture: texture)
+            .inputReadContexts(for: output)
+        XCTAssertEqual(contexts.primary, contexts.blend)
+        XCTAssertNil(try C7Blend(with: .sourceOver, blendTexture: nil).inputReadContexts(for: output).blend)
+
+        let smaller = try makePatternTexture(width: 6, height: 8)
+        XCTAssertThrowsError(try C7Blend(with: .sourceOver, blendTexture: smaller)
+            .inputReadContexts(for: output)) { error in
+            guard case HarbethError.textureSizeMismatch = error else { return XCTFail("应当拒绝尺寸不匹配") }
+        }
+    }
+
+    func testBlendCroppedInputsMatchTheSameFullCanvasRegion() throws {
+        let base = try makePatternTexture(width: 13, height: 11)
+        let top = try NeighborhoodTestImage(width: 13, height: 11, format: .rgba8Unorm).texture
+        let window = CGRect(x: 3, y: 2, width: 7, height: 5)
+        let output = try TextureRegionContext(
+            logicalExtent: CGRect(x: 0, y: 0, width: 13, height: 11),
+            readRegion: window, writeRegion: window
+        )
+        func crop(_ texture: MTLTexture, _ rect: CGRect) throws -> MTLTexture {
+            try HarbethIO(element: texture, filter: C7CropBlit(rect: rect)).output()
+        }
+        for mode in [C7Blend.BlendType.sourceOver, .dissolve, .multiply, .mask] {
+            let blend = C7Blend(with: mode, blendTexture: top, intensity: 0.65)
+            let regions = try blend.inputReadContexts(for: output)
+            let full = try HarbethIO(element: base, filter: blend).output()
+            let local = try C7Blend(with: mode, blendTexture: crop(top, XCTUnwrap(regions.blend).readRegion), intensity: 0.65)
+            let tile = try HarbethIO(element: crop(base, regions.primary.readRegion), filter: local).output()
+            XCTAssertEqual(try bytes(in: tile), try bytes(in: crop(full, window)))
+        }
+    }
+
     func testEmptyWriteRegionIsAnExplicitNoOp() throws {
         let context = try TextureRegionContext(
             logicalExtent: CGRect(x: 0, y: 0, width: 20, height: 20),

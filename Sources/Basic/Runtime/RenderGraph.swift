@@ -46,10 +46,11 @@ struct RenderPlanGraph: Sendable {
 
     let nodes: [Node]
     let stages: [RenderStage]
-    let filterFingerprint: String
+    fileprivate(set) var filterFingerprint: String
     let modifiesAlpha: Bool
 
-    init(graph: RenderGraph, nodeDiagnostics: [RenderNodeDiagnostic], profile: RenderProfile) {
+    init(graph: RenderGraph, nodeDiagnostics: [RenderNodeDiagnostic], profile: RenderProfile,
+         preparationCost: (bytes: Int, count: Int) = (0, 0)) {
         nodes = graph.nodes.map {
             Node(
                 kind: $0.kind,
@@ -59,7 +60,12 @@ struct RenderPlanGraph: Sendable {
                 isResizeFilter: $0.filter is C7Resize
             )
         }
-        stages = GraphOptimizer.optimize(graph: graph, nodeDiagnostics: nodeDiagnostics, profile: profile)
+        var compiled = GraphOptimizer.optimize(graph: graph, nodeDiagnostics: nodeDiagnostics, profile: profile)
+        if !compiled.isEmpty, preparationCost.count > 0 {
+            compiled[0].temporaryTextureBytes += preparationCost.bytes
+            compiled[0].temporaryTextureCount += preparationCost.count
+        }
+        stages = compiled
         filterFingerprint = graph.nodes.compactMap(\.filter).planningFingerprint
         modifiesAlpha = graph.nodes.contains { $0.filter?.defaultAlphaBehavior == .modifiesAlpha }
     }
@@ -270,7 +276,10 @@ struct RenderNodeDiagnostic: Sendable, Codable, Equatable, Hashable {
     let inputSize: C7Size
     let outputSize: C7Size
     let breaksFusion: Bool
-    let parameterSummary: [String: String]
+    fileprivate(set) var parameterSummary: [String: String]
+    // 旧快照没有逐步目标信息，缺省时沿用阶段估算。
+    var writtenPixelFormat: PixelFormatContract?
+    var sharesLaterTarget: Bool?
 }
 
 public struct RenderPlanDiagnostics: Sendable, Codable, Equatable, Hashable {
@@ -316,7 +325,7 @@ public struct RenderPlanDiagnostics: Sendable, Codable, Equatable, Hashable {
     public let colorConversionCount: Int
     public let pixelFormatConversionCount: Int
     public let lossyConversionCount: Int
-    let nodes: [RenderNodeDiagnostic]
+    fileprivate(set) var nodes: [RenderNodeDiagnostic]
     let stages: [RenderStage]
 
     init(profile: RenderProfile,
@@ -827,13 +836,13 @@ public struct RenderPlanDiagnostics: Sendable, Codable, Equatable, Hashable {
 }
 
 struct RenderPlan: Sendable {
-    let graph: RenderPlanGraph
+    private(set) var graph: RenderPlanGraph
     private(set) var imageGraph: ImageGraph?
     let profile: RenderProfile
     let requiresCompletedGPUWork: Bool
     let containsBoundary: Bool
     let optimizedStages: [RenderStage]
-    let diagnostics: RenderPlanDiagnostics
+    private(set) var diagnostics: RenderPlanDiagnostics
     let executionSlots: [RenderExecutionSlot]
 
     private init(graph: RenderPlanGraph,
@@ -969,6 +978,20 @@ struct RenderPlan: Sendable {
         diagnostics.summary
     }
 
+    /// 命中同结构的内置点运算计划后，仅刷新本次参数。缓存中的值和其他在途请求不受影响。
+    func bindingPointwiseValues(_ filters: [C7FilterProtocol]) -> RenderPlan {
+        let fingerprint = filters.planningFingerprint
+        guard fingerprint != graph.filterFingerprint else { return self }
+        var copy = self
+        copy.graph.filterFingerprint = fingerprint
+        for slot in executionSlots {
+            guard let index = slot.filterIndex, filters.indices.contains(index),
+                  copy.diagnostics.nodes.indices.contains(slot.nodeIndex) else { continue }
+            copy.diagnostics.nodes[slot.nodeIndex].parameterSummary = GraphCompiler.parameterSummary(for: filters[index])
+        }
+        return copy
+    }
+
     func withoutImageGraph() -> RenderPlan {
         var plan = self
         plan.imageGraph = nil
@@ -1092,17 +1115,21 @@ enum GraphOptimizer {
         )
         var reusableTextureCount = 0
         var estimatedTransientByteCount = stages.reduce(0) { $0 + $1.temporaryTextureBytes }
+        // 同一阶段仍可能执行多次写入。真正融合的算子只保留一个节点。
         var estimatedPersistentByteCount = 0
-        for decision in lifecycleDecisions {
+        for (stage, decision) in zip(stages, lifecycleDecisions) {
+            for index in stage.nodeIndices.dropLast() where nodeDiagnostics.indices.contains(index) {
+                let node = nodeDiagnostics[index]
+                if node.sharesLaterTarget != true {
+                    estimatedTransientByteCount += estimatedByteCount(for: node.outputSize, pixelFormat: node.writtenPixelFormat ?? inputPixelFormat)
+                }
+            }
             if decision.action == .reuseTransient { reusableTextureCount += 1 }
-            let bytes = estimatedByteCount(
-                for: decision.size,
-                pixelFormat: pixelFormat(
-                    for: decision,
-                    outputContract: outputContract,
-                    inputPixelFormat: inputPixelFormat
-                )
-            )
+            let terminal = stage.nodeIndices.last.flatMap { nodeDiagnostics.indices.contains($0) ? nodeDiagnostics[$0] : nil }
+            if terminal?.sharesLaterTarget == true { continue }
+            let format = pixelFormat(for: decision, outputContract: outputContract, inputPixelFormat: inputPixelFormat)
+            let targetFormat = decision.action.isTransient ? terminal?.writtenPixelFormat ?? format : format
+            let bytes = estimatedByteCount(for: decision.size, pixelFormat: targetFormat)
             switch decision.action {
             case .reuseTransient, .allocateTransient:
                 estimatedTransientByteCount += bytes
@@ -1289,20 +1316,11 @@ enum GraphOptimizer {
     }
 
     private static func bytesPerPixel(for pixelFormat: PixelFormatContract) -> Int {
+        if let format = pixelFormat.metalPixelFormat { return format.renderBytesPerPixel }
         switch pixelFormat.precision {
         case .float32: return 16
         case .float16: return 8
-        case .unorm8, .preserveInput, .custom:
-            if let metalPixelFormat = pixelFormat.metalPixelFormat {
-                switch metalPixelFormat {
-                case .r8Unorm: return 1
-                case .rg8Unorm: return 2
-                case .rgba16Float: return 8
-                case .rgba32Float: return 16
-                default: return 4
-                }
-            }
-            return 4
+        default: return 4
         }
     }
 
@@ -1450,15 +1468,20 @@ enum GraphCompiler {
                         sourceDescriptor: ImageSourceDescriptor? = nil,
                         auxiliaryInputDescriptor: ImageSourceDescriptor? = nil,
                         imageGraph: ImageGraph? = nil,
-                        graphOptimizationDecisions: [String] = []) -> RenderPlan {
+                        graphOptimizationDecisions: [String] = [],
+                        preparationCost: (bytes: Int, count: Int) = (0, 0)) -> RenderPlan {
         var currentSize = inputSize
         var nodeDiagnostics: [RenderNodeDiagnostic] = []
         var inferredOutputContract = RenderOutputContract.preserveInput
+        var writtenFormat: PixelFormatContract?
         let nodes = filters.enumerated().map { index, filter -> RenderNode in
             let input = currentSize
             let outputSize = filter.resize(input: currentSize)
             let descriptor = filter.kernelDescriptor(inputSize: input)
             inferredOutputContract = resolveOutputContract(descriptor.outputContract, preserving: inferredOutputContract)
+            if let format = descriptor.outputContract.pixelFormat.metalPixelFormat {
+                writtenFormat = PixelFormatContract(pixelFormat: format, preservesInput: false)
+            }
             let resizes = outputSize.width != currentSize.width || outputSize.height != currentSize.height
             currentSize = outputSize
             let kind = nodeKind(for: filter)
@@ -1471,7 +1494,8 @@ enum GraphCompiler {
                     inputSize: input,
                     outputSize: outputSize,
                     breaksFusion: breaksFusion,
-                    parameterSummary: parameterSummary(for: filter)
+                    parameterSummary: parameterSummary(for: filter),
+                    writtenPixelFormat: writtenFormat
                 )
             )
             return RenderNode(
@@ -1519,8 +1543,16 @@ enum GraphCompiler {
         } else {
             finalNodes = nodes
         }
+        // 双缓冲的目标只在最后一次写入时计入物理预算。图层末端缩放另占一个目标。
+        let plainLayers = compilationSource == .layerComposite && preparationCost.count == 0 && filters.allSatisfy { $0 is LayerComposite }
+        let linear = (compilationSource == .nodeGraph || compilationSource == .filtersPrimitive) && nodes.count == finalNodes.count
+        if profile.enablesDoubleBuffer, nodes.count > 2, plainLayers || linear,
+           nodes.allSatisfy({ !$0.breaksFusion }), filters.allSatisfy(RenderExecutionCompiler.supportsPairedTarget) {
+            for index in 0..<(nodes.count - 2) { nodeDiagnostics[index].sharesLaterTarget = true }
+        }
         return RenderPlan(
-            graph: RenderPlanGraph(graph: RenderGraph(nodes: finalNodes), nodeDiagnostics: nodeDiagnostics, profile: profile),
+            graph: RenderPlanGraph(graph: RenderGraph(nodes: finalNodes), nodeDiagnostics: nodeDiagnostics,
+                                   profile: profile, preparationCost: preparationCost),
             profile: profile,
             derivative: resolvedDerivative,
             inputSize: inputSize,
@@ -1580,7 +1612,7 @@ enum GraphCompiler {
         return modifierName.isEmpty ? typeName : "\(typeName).\(modifierName)"
     }
 
-    private static func parameterSummary(for filter: C7FilterProtocol) -> [String: String] {
+    fileprivate static func parameterSummary(for filter: C7FilterProtocol) -> [String: String] {
         var summary = filter.parameterDescription
             .mapValues { value in
                 if filter is C7Blend, let texture = value as? MTLTexture {

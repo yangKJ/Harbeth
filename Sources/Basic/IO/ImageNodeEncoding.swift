@@ -17,6 +17,7 @@ public final class ImageNodeEncodingContext: @unchecked Sendable {
     private var order: [String] = []
     private var hits = 0
     private var misses = 0
+    private var boundHits = 0
 
     public init() {}
 
@@ -24,6 +25,13 @@ public final class ImageNodeEncodingContext: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return (caches.count, hits, misses)
+    }
+
+    /// 区分已经绑定的程序命中与只复用了全局计划的请求。
+    public var reuseStatistics: (boundPrograms: Int, plansOnly: Int, misses: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (boundHits, hits - boundHits, misses)
     }
 
     public func removeAll() {
@@ -44,8 +52,9 @@ public final class ImageNodeEncodingContext: @unchecked Sendable {
         return cache
     }
 
-    func record(reused: Bool) {
+    func record(reused: Bool, bound: Bool) {
         lock.lock()
+        if bound { boundHits += 1 }
         if reused { hits += 1 } else { misses += 1 }
         lock.unlock()
     }
@@ -62,7 +71,8 @@ extension HarbethIO where Dest == MTLTexture {
         context: ImageNodeEncodingContext? = nil,
         profile: RenderProfile = .stablePreview,
         generation: UInt64 = 0,
-        alphaType: AlphaType = .alphaIsOne
+        alphaType: AlphaType = .alphaIsOne,
+        destinationTexture: MTLTexture? = nil
     ) throws -> RenderedFrame {
         guard commandBuffer.status == .notEnqueued,
               commandBuffer.device === element.device,
@@ -120,8 +130,8 @@ extension HarbethIO where Dest == MTLTexture {
             io.executionProgramCache = context?.cache(for: identifier)
         }
         let program = io.makeRenderProgram(input: element)
-        context?.record(reused: program.reusedCachedPlan)
-        let encoded = try io.encodeManagedRenderProgram(program, commandBuffer: commandBuffer)
+        context?.record(reused: program.reusedCachedPlan, bound: program.reusedBoundProgram)
+        let encoded = try io.encodeManagedRenderProgram(program, commandBuffer: commandBuffer, destinationTexture: destinationTexture)
         commandBuffer.addCompletedHandler { _ in encoded.releaseIntermediates() }
         return RenderedFrame(
             texture: encoded.result.texture,
@@ -236,12 +246,33 @@ extension ImageNode {
         generation: UInt64 = 0,
         alphaType: AlphaType = .alphaIsOne
     ) throws -> RenderedFrame {
-        var sourceNode = self
-        var chain: [C7FilterProtocol] = []
-        while case .filters(let input, let filters) = sourceNode.storage {
-            chain = filters + chain
-            sourceNode = input
-        }
+        try encodeFrame(
+            into: commandBuffer, inputColorSpace: inputColorSpace, workingColorSpace: workingColorSpace,
+            inputColorProfile: inputColorProfile, context: context, pixelFormat: pixelFormat,
+            profile: profile, identifier: identifier, generation: generation, alphaType: alphaType,
+            destinationTexture: nil
+        )
+    }
+
+    /// 纹理源以 C7TextureGeometry 结束时可借用独占目标，宿主负责保留至 GPU 完成。
+    /// 目标必须可写、与输入没有共享底层存储且与请求的尺寸和像素格式一致。
+    /// 仅当返回纹理与目标为同一对象时才完成直写，其他情况仍返回独立处理结果。
+    public func encodeFrame(
+        into commandBuffer: MTLCommandBuffer,
+        inputColorSpace: ImageColorSpaceContract,
+        workingColorSpace: ImageColorSpaceContract,
+        inputColorProfile: CGColorSpace? = nil,
+        context: ImageNodeEncodingContext? = nil,
+        pixelFormat: MTLPixelFormat = .rgba16Float,
+        profile: RenderProfile = .stablePreview,
+        identifier: String = "ImageNode.EncodedFrame",
+        generation: UInt64 = 0,
+        alphaType: AlphaType = .alphaIsOne,
+        destinationTexture: MTLTexture?
+    ) throws -> RenderedFrame {
+        let route = flattenedFilterRoute()
+        let sourceNode = route.input
+        var chain = route.filters
         if case .layerComposite(let recipe) = sourceNode.storage {
             guard recipe.outputContract == .preserveInput else {
                 throw HarbethError.configurationInvalid("相机分层图的输出合同由编码入口统一指定。")
@@ -256,14 +287,10 @@ extension ImageNode {
                       layer.rasterSampleCount == 1 else {
                     throw HarbethError.configurationInvalid("外部编码接受已物化遮罩与标准纹理图层。")
                 }
-                var transform = layer.transform
-                transform.rotationDegrees += layer.rotation
-                if layer.flipOptions.horizontal { transform.mirrorsHorizontally.toggle() }
-                if layer.flipOptions.vertical { transform.flipsVertically.toggle() }
                 guard case .texture(let texture) = layer.content else {
                     throw HarbethError.configurationInvalid("图层输入必须先准备为纹理。")
                 }
-                let filters = transform.makeFilters(inputSize: C7Size(texture: texture)) + layer.filters
+                let filters = layer.preparationFilters(inputSize: C7Size(texture: texture))
                 let prepared = try ImageNode.texture(texture).applying(filters: filters).encodeFrame(
                     into: commandBuffer, inputColorSpace: inputColorSpace, workingColorSpace: workingColorSpace,
                     inputColorProfile: inputColorProfile, context: context, pixelFormat: pixelFormat,
@@ -308,7 +335,8 @@ extension ImageNode {
                 context: context,
                 profile: profile,
                 generation: generation,
-                alphaType: alphaType
+                alphaType: alphaType,
+                destinationTexture: destinationTexture
             )
         case .renderedFrame(let frame):
             guard frame.resolvedOutputSize == C7Size(texture: frame.texture) else {
@@ -351,6 +379,12 @@ extension ImageNode {
 extension TextureLoader {
     /// 严格GPU映射，不能因平面映射失败而转成CGImage或CPU复制。
     public static func resolveGPUTextureSource(with buffer: CVPixelBuffer) throws -> PixelBufferTextureSource {
+        try resolveGPUTextureSource(with: buffer, usage: [])
+    }
+
+    /// 输出缓冲显式请求着色器写权限。映射失败时由调用方选择兼容的复制路径。
+    public static func resolveGPUTextureSource(with buffer: CVPixelBuffer, usage: MTLTextureUsage) throws -> PixelBufferTextureSource {
+        let attributes = usage.isEmpty ? nil : [kCVMetalTextureUsage: usage.rawValue] as CFDictionary
         let plan = buffer.c7.makeTextureBridgePlan()
         guard plan.loadStrategy == .directMetalTexture || plan.loadStrategy == .directPlaneTexture,
               let cache = HarbethContext.shared.cvMetalTextureCache else {
@@ -366,7 +400,7 @@ extension TextureLoader {
             let width = planar ? CVPixelBufferGetWidthOfPlane(buffer, index) : CVPixelBufferGetWidth(buffer)
             let height = planar ? CVPixelBufferGetHeightOfPlane(buffer, index) : CVPixelBufferGetHeight(buffer)
             var reference: CVMetalTexture?
-            guard CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, cache, buffer, nil,
+            guard CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, cache, buffer, attributes,
                 format, width, height, index, &reference) == kCVReturnSuccess,
                   let reference, let texture = CVMetalTextureGetTexture(reference) else {
                 throw HarbethError.source2Texture

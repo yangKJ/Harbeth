@@ -800,6 +800,10 @@ public final class HarbethContext: @unchecked Sendable {
         )
     }
 
+    func prewarmTexturePoolSync(descriptors: [MTLTextureDescriptor]) {
+        texturePoolStorage.prewarmTexturePoolSync(descriptors: descriptors)
+    }
+
     public var texturePoolStatistics: TexturePoolStatistics {
         texturePoolStorage.statistics
     }

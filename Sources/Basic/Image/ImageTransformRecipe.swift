@@ -299,22 +299,22 @@ public struct ImageTransformRecipe {
     }
 
     fileprivate static func stableFloatDescription(_ value: Float) -> String {
-        String(format: "%.6f", locale: Locale(identifier: "en_US_POSIX"), value)
+        String(format: "%.6f", locale: Locale(identifier: "en_US_POSIX"), value) + "#\(value.bitPattern)"
     }
 
     fileprivate static func stableRectDescription(_ rect: CGRect) -> String {
         [
-            stableFloatDescription(Float(rect.origin.x)),
-            stableFloatDescription(Float(rect.origin.y)),
-            stableFloatDescription(Float(rect.width)),
-            stableFloatDescription(Float(rect.height))
+            String(Double(rect.origin.x).bitPattern),
+            String(Double(rect.origin.y).bitPattern),
+            String(Double(rect.width).bitPattern),
+            String(Double(rect.height).bitPattern)
         ].joined(separator: ",")
     }
 
     fileprivate static func stableSizeDescription(_ size: CGSize) -> String {
         [
-            stableFloatDescription(Float(size.width)),
-            stableFloatDescription(Float(size.height))
+            String(Double(size.width).bitPattern),
+            String(Double(size.height).bitPattern)
         ].joined(separator: "x")
     }
 

@@ -598,7 +598,7 @@ final class PerformanceMonitor: @unchecked Sendable {
                 \(identifier):
                 Total Time: \(totalTimeStr)ms | CPU Time: \(cpuTimeStr)ms | GPU Time: \(gpuTimeStr)ms
                 GPU Utilization: \(gpuUtilizationStr)% | Texture Hit Rate: \(texHit)% | Pipeline Hit Rate: \(pipelineHit)%
-                Memory Allocated: \(memAlloc) MB | Peak Memory: \(peakMem) MB | Errors: \(metrics.errors.count)\(filterStr)
+                Memory Allocated: \(memAlloc) MB | Largest Allocation: \(peakMem) MB | Errors: \(metrics.errors.count)\(filterStr)
                 """
         )
         if isFinal && configuration.logLevel >= .warning {

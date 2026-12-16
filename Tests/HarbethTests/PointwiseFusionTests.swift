@@ -231,4 +231,28 @@ final class PointwiseFusionTests: XCTestCase {
         XCTAssertEqual((execution[0] as? C7FusedPointOperations)?.fusedOperationCount, PointwiseFusionPlanner.maximumOperationCount)
         XCTAssertEqual((execution[1] as? C7FusedPointOperations)?.fusedOperationCount, 3)
     }
+
+    func testSpecializedFunctionConstantsCoverEveryStrictOperationSequence() {
+        let kinds: [C7FusedPointOperations.Operation.Kind] = [
+            .brightness, .contrast, .saturation, .exposure, .gamma, .opacity, .whiteBalance
+        ]
+        var keys = Set<[String]>()
+        for selection in 0..<(1 << kinds.count) where (2...6).contains(selection.nonzeroBitCount) {
+            let sequence = kinds.enumerated().compactMap { index, kind -> C7FusedPointOperations.Operation? in
+                guard selection & (1 << index) != 0 else { return nil }
+                return .init(kind: kind, value: Float(index + 1))
+            }
+            let filter = C7FusedPointOperations(operations: sequence)
+            XCTAssertTrue(filter.usesSpecializedKernel)
+            XCTAssertTrue(keys.insert(filter.computeKernelFunctionConstants.map(\.fingerprint)).inserted)
+        }
+        XCTAssertEqual(keys.count, 119)
+        let ordered = [C7FusedPointOperations.Operation(kind: .brightness, value: 0.1), .init(kind: .contrast, value: 1.1)]
+        let reversed = C7FusedPointOperations(operations: Array(ordered.reversed()))
+        let repeated = C7FusedPointOperations(operations: [ordered[0], ordered[0]])
+        XCTAssertFalse(reversed.usesSpecializedKernel)
+        XCTAssertFalse(repeated.usesSpecializedKernel)
+        XCTAssertTrue(reversed.computeKernelFunctionConstants.isEmpty)
+        XCTAssertTrue(repeated.computeKernelFunctionConstants.isEmpty)
+    }
 }

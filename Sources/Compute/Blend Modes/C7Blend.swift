@@ -72,6 +72,17 @@ public struct C7Blend: C7FilterProtocol, BlitProtocol {
     }
     public var kernelOutputContract: RenderOutputContract { isBypassed ? .preserveInput : .premultipliedColorOutput }
 
+    /// 等尺寸的两路输入需使用返回的同一矩形分别裁切后再混合。
+    /// 仅裁切主图会让前景按整图重新采样。旁路不读取前景，尺寸不一致时拒绝推导。
+    public func inputReadContexts(for output: TextureRegionContext) throws -> (
+        primary: TextureRegionContext, blend: TextureRegionContext?
+    ) {
+        let primary = try output.inputReadContext(forInputLogicalExtent: output.logicalExtent, footprint: .point)
+        guard !isBypassed, let blendTexture else { return (primary, nil) }
+        let extent = CGRect(x: 0, y: 0, width: blendTexture.width, height: blendTexture.height)
+        return (primary, try output.inputReadContext(forInputLogicalExtent: extent, footprint: .point))
+    }
+
     public func encode(commandBuffer: MTLCommandBuffer, textures: [MTLTexture]) throws -> MTLTexture {
         guard textures.count >= 2 else { throw HarbethError.filterParameterInvalid("混合旁路缺少来源或目标") }
         let output = textures[0], input = textures[1]

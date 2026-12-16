@@ -388,7 +388,6 @@ extension HarbethIO where Dest == MTLTexture {
             return EncodedTextureProgram(output: element, allocatedTextures: [])
         }
 
-        prepareTextureLifecycle(for: program.plan, inputPixelFormat: element.pixelFormat)
         let rendering: RawTextureRendering
         if shouldUseDoubleBuffer(input: element, program: program, minimumFilterCount: 2) {
             rendering = try doubleBuffering(input: element, program: program, commandBuffer: commandBuffer)
@@ -399,7 +398,11 @@ extension HarbethIO where Dest == MTLTexture {
     }
 
     /// 把已编译的线性程序编码进调用方命令缓冲区但不提交，供上层配方维持单次 GPU 提交。
-    func encodeManagedRenderProgram(_ program: RenderExecutionProgram, commandBuffer: MTLCommandBuffer) throws -> EncodedManagedTextureProgram {
+    func encodeManagedRenderProgram(
+        _ program: RenderExecutionProgram,
+        commandBuffer: MTLCommandBuffer,
+        destinationTexture: MTLTexture? = nil
+    ) throws -> EncodedManagedTextureProgram {
         guard program.sourceFilterFingerprint == filters.chainRecipe.fingerprint,
               program.diagnostics.inputSize == C7Size(texture: element) else {
             throw HarbethError.configurationInvalid(
@@ -409,12 +412,12 @@ extension HarbethIO where Dest == MTLTexture {
         guard program.steps.isEmpty == false else {
             return EncodedManagedTextureProgram(result: ManagedTextureResult(texture: element, lease: nil), producedLeases: [])
         }
-        prepareTextureLifecycle(for: program.plan, inputPixelFormat: element.pixelFormat)
+        let target = destinationTexture.flatMap { directGeometryTarget($0, program: program) }
         let managed: (result: ManagedTextureResult, intermediateLeases: [TextureLease])
-        if shouldUseDoubleBuffer(input: element, program: program, minimumFilterCount: 2) {
+        if target == nil, shouldUseDoubleBuffer(input: element, program: program, minimumFilterCount: 2) {
             managed = try doubleBufferingManaged(input: element, program: program, commandBuffer: commandBuffer)
         } else {
-            managed = try singleBufferManaged(input: element, program: program, commandBuffer: commandBuffer)
+            managed = try singleBufferManaged(input: element, program: program, commandBuffer: commandBuffer, target: target)
         }
         var leases = managed.intermediateLeases
         if let finalLease = managed.result.lease, leases.contains(where: { $0 === finalLease }) == false {
@@ -440,7 +443,6 @@ extension HarbethIO where Dest == MTLTexture {
         if program.steps.isEmpty {
             return .completed(identifier: identifier, output: element, diagnostics: program.diagnostics)
         }
-        prepareTextureLifecycle(for: program.plan, inputPixelFormat: element.pixelFormat)
         let commandBuffer = try makeCommandBuffer(for: nil)
         do {
             let rendering: RawTextureRendering
@@ -575,7 +577,6 @@ extension HarbethIO where Dest == MTLTexture {
     }
 
     private func processManagedBatchedFilters(input: MTLTexture, program: RenderExecutionProgram) throws -> ManagedTextureResult {
-        prepareTextureLifecycle(for: program.plan, inputPixelFormat: input.pixelFormat)
         let commandBuffer = try makeCommandBuffer(for: nil)
         let managed: (result: ManagedTextureResult, intermediateLeases: [TextureLease])
         do {
@@ -602,7 +603,7 @@ extension HarbethIO where Dest == MTLTexture {
     }
 
     private func processManagedInterleavedFilters(input: MTLTexture, program: RenderExecutionProgram) throws -> ManagedTextureResult {
-        prepareTextureLifecycle(for: program.plan, inputPixelFormat: input.pixelFormat)
+        prepareTextureLifecycle(for: program, inputPixelFormat: input.pixelFormat)
         var currentTexture = input
         var currentLease: TextureLease?
         for step in program.steps {
@@ -649,11 +650,32 @@ extension HarbethIO where Dest == MTLTexture {
         return ManagedTextureResult(texture: currentTexture, lease: currentLease)
     }
 
-    private func singleBufferManaged(input: MTLTexture, program: RenderExecutionProgram, commandBuffer: MTLCommandBuffer) throws -> (ManagedTextureResult, [TextureLease]) {
+    /// 宿主目标不进入纹理池。仅为能证明写满目标的末步开放，排除纹理视图与共享底层存储。
+    private func directGeometryTarget(_ target: MTLTexture, program: RenderExecutionProgram) -> MTLTexture? {
+        guard let last = program.steps.last, last.filter is C7TextureGeometry,
+              target.device === element.device, target.textureType == .type2D, target.sampleCount == 1,
+              target.usage.contains(.shaderWrite), !target.isFramebufferOnly,
+              target.width == last.outputSize.width, target.height == last.outputSize.height,
+              target.pixelFormat == resolvedBufferPixelFormat(sourcePixelFormat: element.pixelFormat),
+              target !== element, target.parent == nil, element.parent == nil,
+              target.buffer == nil, target.heap == nil,
+              program.filters.allSatisfy({ $0.otherInputTextures.isEmpty }) else { return nil }
+        if let surface = target.iosurface, surface === element.iosurface { return nil }
+        return target
+    }
+
+    private func singleBufferManaged(
+        input: MTLTexture, program: RenderExecutionProgram, commandBuffer: MTLCommandBuffer, target: MTLTexture? = nil
+    ) throws -> (ManagedTextureResult, [TextureLease]) {
         var currentTexture = input
+        if target == nil { prepareTextureLifecycle(for: program, inputPixelFormat: input.pixelFormat) }
         var producedLeases: [TextureLease] = []
         do {
-            for step in program.steps {
+            for (index, step) in program.steps.enumerated() {
+                if let target, index == program.steps.count - 1, currentTexture !== target {
+                    currentTexture = try encodeFilter(input: currentTexture, filter: step.filter, destination: target, for: commandBuffer)
+                    continue
+                }
                 let stage = try textureIOManaged(input: currentTexture, filter: step.filter, for: commandBuffer)
                 if let lease = stage.lease {
                     producedLeases.append(lease)
@@ -681,16 +703,10 @@ extension HarbethIO where Dest == MTLTexture {
             if case .render = filter.resolvedModifierDescription { return true }
             return false
         }
-        if requiresRenderTarget == false {
-            prewarmDoubleBufferReservations(
-                for: program.plan,
-                fallbackSize: C7Size(width: width, height: height),
-                inputPixelFormat: pixelFormat
-            )
-        }
         let doubleBufferUsage: MTLTextureUsage = requiresRenderTarget
             ? [.shaderRead, .shaderWrite, .renderTarget]
             : [.shaderRead, .shaderWrite]
+        prewarmPair(width: width, height: height, pixelFormat: pixelFormat, usage: doubleBufferUsage)
         let leaseA = try TextureLoader.makeTextureLease(
             width: width,
             height: height,

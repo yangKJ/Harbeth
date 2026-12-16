@@ -62,6 +62,46 @@ final class MaskSemanticIdentityTests: XCTestCase {
         XCTAssertNotEqual(MaskDerivedOperation.threshold(v).fingerprint, MaskDerivedOperation.threshold(next).fingerprint)
     }
 
+    func testLayerMaskAndCompositingMaskKeepPersistentAndTransientPixelsDistinct() throws {
+        let background = try image([0, 0, 0, 1])
+        let content = try image([1, 1, 1, 1])
+        let black = try image([0, 0, 0, 1])
+        let white = try image([1, 1, 1, 1])
+        for useCompositingMask in [false, true] {
+            func node(_ texture: MTLTexture) -> ImageNode {
+                let mask = MaskDescriptor(texture: texture, component: .red)
+                let layer = ImageLayer(
+                    content: .texture(content),
+                    mask: useCompositingMask ? nil : mask,
+                    compositingMask: useCompositingMask ? mask : nil
+                )
+                return .layerComposite(.init(background: .texture(background), layers: [layer]))
+            }
+            let a = node(black), b = node(white)
+            try assertCache(a, b)
+            let first = try a.withCachePolicy(.persistent).makeTexture()
+            XCTAssertTrue(try a.withCachePolicy(.persistent).makeTexture() === first)
+            XCTAssertEqual(try NeighborhoodTestImage.read(first), [0, 0, 0, 1])
+            XCTAssertEqual(try NeighborhoodTestImage.read(b.makeTexture()), [1, 1, 1, 1])
+        }
+    }
+
+    func testLayerIdentityUsesMaskRevisionAndExactGeometry() throws {
+        let texture = try image([1, 1, 1, 1])
+        func layer(revision: UInt64 = 1, x: CGFloat = 0.10001, opacity: Float = 0.50001) -> ImageLayer {
+            let plane = MaskPlane(texture: texture, resourceIdentity: .init(identifier: "layer", revision: revision))
+            return ImageLayer(
+                content: .texture(texture),
+                normalizedFrame: .init(x: x, y: 0, width: 0.5, height: 1),
+                opacity: opacity,
+                mask: MaskDescriptor(plane: plane)
+            )
+        }
+        XCTAssertNotEqual(layer().fingerprint, layer(revision: 2).fingerprint)
+        XCTAssertNotEqual(layer().fingerprint, layer(x: 0.10004).fingerprint)
+        XCTAssertNotEqual(layer().fingerprint, layer(opacity: 0.50004).fingerprint)
+    }
+
     func testImmutableInitialMaskIsReusedOnceAndExposureInvalidatesReuse() throws {
         let size = C7Size(width: 8, height: 6)
         let gradient = MaskGradientRecipe(size: size, kind: .linear(startPoint: .zero, endPoint: .init(x: 1, y: 0)))

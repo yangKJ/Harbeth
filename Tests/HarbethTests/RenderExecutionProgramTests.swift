@@ -257,6 +257,32 @@ final class RenderExecutionProgramTests: XCTestCase {
         XCTAssertNotEqual(changed.sourceFilterFingerprint, original.sourceFilterFingerprint)
     }
 
+    func testChangingOnlyPointValuesRebindsPixelsAndDiagnostics() throws {
+        let texture = try NeighborhoodTestImage.make(width: 1, height: 1, values: [0.2, 0.3, 0.4, 1])
+        func chain(_ value: Float) -> [C7FilterProtocol] {
+            [C7Brightness(brightness: value), C7Contrast(contrast: 1.1)]
+        }
+        let first = HarbethIO(element: texture, filters: chain(0.1)).makeRenderProgram(input: texture)
+        let second = HarbethIO(element: texture, filters: chain(0.3)).makeRenderProgram(input: texture)
+        XCTAssertTrue(second.reusedCachedPlan)
+        XCTAssertFalse(second.reusedBoundProgram)
+        XCTAssertNotEqual(first.fingerprint, second.fingerprint)
+        XCTAssertNotEqual(first.diagnostics.nodes, second.diagnostics.nodes)
+        let a = ImageNode.texture(texture).applying(filters: chain(0.1))
+        let b = ImageNode.texture(texture).applying(filters: chain(0.3))
+        let initial = try a.makeDiagnostics()
+        let count = HarbethContext.shared.renderPlanCacheCount()
+        let rebound = try b.makeDiagnostics()
+        XCTAssertEqual(HarbethContext.shared.renderPlanCacheCount(), count)
+        XCTAssertNotEqual(initial.nodes, rebound.nodes)
+        XCTAssertNotEqual(a.resolutionFingerprint(), b.resolutionFingerprint())
+        let actual = try NeighborhoodTestImage.read(b.makeTexture())
+        HarbethContext.shared.removeAllRenderPlans()
+        XCTAssertEqual(try b.makeDiagnostics().nodes, rebound.nodes)
+        XCTAssertEqual(try NeighborhoodTestImage.read(b.makeTexture()), actual)
+        XCTAssertNotEqual(try NeighborhoodTestImage.read(a.makeTexture()), actual)
+    }
+
     func testTextureFrameDeliveryCarriesFinalLease() async throws {
         let source = try makeTexture()
         let io = HarbethIO(element: source, filters: [C7Brightness(brightness: 0.1)])

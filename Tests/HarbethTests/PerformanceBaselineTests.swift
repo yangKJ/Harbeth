@@ -5,6 +5,77 @@ import CoreVideo
 
 final class PerformanceBaselineTests: XCTestCase {
 
+    /// 固定同一输入和输出。只比较末步直写与中间纹理复制，避免把宿主排队算进 GPU 时间。
+    func testPairedGeometryOutputAndParameterScrubbing() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["HARBETH_RUN_DELIVERY_BENCHMARKS"] == "1")
+        let context = HarbethContext.shared
+        let source = try makeTexture(width: 640, height: 360, pixel: [66, 112, 150, 255])
+        func report(_ name: String, _ values: [Double]) {
+            let ordered = values.sorted()
+            func p(_ fraction: Double) -> Double { ordered[Int(ceil(fraction * Double(ordered.count))) - 1] }
+            print("Harbeth \(name) n=\(values.count) ms p50=\(p(0.5)) p95=\(p(0.95)) p99=\(p(0.99))")
+        }
+        let geometry = try C7TextureGeometry(width: 3840, height: 2160, mirrorsHorizontally: true)
+        let node = ImageNode.texture(source).applying(geometry)
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: 3840, height: 2160, mipmapped: false)
+        descriptor.usage = [.shaderRead, .shaderWrite]
+        descriptor.storageMode = .shared
+        let target = try XCTUnwrap(source.device.makeTexture(descriptor: descriptor))
+        let queue = try XCTUnwrap(source.device.makeCommandQueue())
+        var wall = [[Double](), [Double]()], gpu = wall
+        for round in 0..<43 {
+            for variant in (round.isMultiple(of: 2) ? [0, 1] : [1, 0]) {
+                try autoreleasepool {
+                    let start = DispatchTime.now().uptimeNanoseconds
+                    let command = try XCTUnwrap(queue.makeCommandBuffer())
+                    let frame = try node.encodeFrame(
+                        into: command, inputColorSpace: .sRGB, workingColorSpace: .sRGB, pixelFormat: .bgra8Unorm,
+                        profile: .exportQuality, destinationTexture: variant == 0 ? nil : target
+                    )
+                    XCTAssertEqual(frame.texture === target, variant == 1)
+                    if variant == 0 {
+                        let blit = try XCTUnwrap(command.makeBlitCommandEncoder())
+                        blit.copy(from: frame.texture, to: target)
+                        blit.endEncoding()
+                    }
+                    command.commit()
+                    command.waitUntilCompleted()
+                    let elapsed = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
+                    XCTAssertEqual(command.status, .completed)
+                    if round >= 3 {
+                        wall[variant].append(elapsed)
+                        if command.gpuEndTime > command.gpuStartTime {
+                            gpu[variant].append((command.gpuEndTime - command.gpuStartTime) * 1000)
+                        }
+                    }
+                    withExtendedLifetime(frame) {}
+                }
+            }
+        }
+        for index in 0...1 {
+            let name = index == 0 ? "4K-copy" : "4K-direct"
+            report(name + "-wall", wall[index])
+            if !gpu[index].isEmpty { report(name + "-gpu", gpu[index]) }
+        }
+        context.removeAllRenderPlans()
+        var cold: [Double] = [], warm: [Double] = []
+        for i in 0..<300 {
+            let filters: [C7FilterProtocol] = [C7Brightness(brightness: Float(i) / 600), C7Contrast(contrast: 1.05)]
+            let io = HarbethIO(element: source, filters: filters)
+            let start = DispatchTime.now().uptimeNanoseconds
+            let reused = io.makeRenderProgram(input: source)
+            let middle = DispatchTime.now().uptimeNanoseconds
+            let compiled = RenderExecutionCompiler.compile(filters: filters, inputSize: C7Size(texture: source))
+            let end = DispatchTime.now().uptimeNanoseconds
+            XCTAssertEqual(reused.reusedCachedPlan, i != 0)
+            XCTAssertEqual(reused.fingerprint, compiled.fingerprint)
+            cold.append(Double(end - middle) / 1e6)
+            warm.append(Double(middle - start) / 1e6)
+        }
+        report("scrub-full-compile", cold)
+        report("scrub-plan-rebind", warm)
+    }
+
     func testHarbethIOFilterChainClockBaseline() throws {
         let input = try makeTexture(width: 256, height: 256, pixel: [96, 128, 160, 255])
         let filters: [C7FilterProtocol] = [

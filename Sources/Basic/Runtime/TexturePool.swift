@@ -187,15 +187,18 @@ final class TexturePool: @unchecked Sendable {
     }
 
     func enqueueTexture(_ texture: MTLTexture) {
+        RenderResourceObservationScope.current?.recordReturn(texture)
         queue.async(flags: .barrier) { self.enqueueTextureLocked(texture) }
     }
 
     func enqueueTextureSync(_ texture: MTLTexture) {
+        RenderResourceObservationScope.current?.recordReturn(texture)
         queue.sync(flags: .barrier) { enqueueTextureLocked(texture) }
     }
 
     func enqueueTexturesSync(_ textures: [MTLTexture]) {
         guard !textures.isEmpty else { return }
+        if let ledger = RenderResourceObservationScope.current { textures.forEach(ledger.recordReturn) }
         queue.sync(flags: .barrier) {
             for texture in textures {
                 enqueueTextureLocked(texture)
@@ -204,8 +207,12 @@ final class TexturePool: @unchecked Sendable {
     }
 
     func makeLease(for texture: MTLTexture, logicalExtent: C7Size? = nil) -> TextureLease {
-        TextureLease(texture: texture, logicalExtent: logicalExtent) { [weak self] in
-            self?.enqueueTextureSync(texture)
+        let ledger = RenderResourceObservationScope.current
+        return TextureLease(texture: texture, logicalExtent: logicalExtent) { [weak self, weak ledger] in
+            // GPU 完成回调可以运行在另一个线程，仍归属发起请求。
+            ledger?.recordReturn(texture)
+            guard let self else { return }
+            self.queue.sync(flags: .barrier) { self.enqueueTextureLocked(texture) }
         }
     }
 
@@ -324,6 +331,39 @@ final class TexturePool: @unchecked Sendable {
 
     func prewarmSync(requests: [PrewarmRequest]) {
         prewarm(requests: requests, synchronously: true)
+    }
+
+    /// 按完整 descriptor 同步预热；数组中的每个 descriptor 都代表一个纹理需求。
+    func prewarmTexturePoolSync(descriptors: [MTLTextureDescriptor]) {
+        let validDescriptors = descriptors.filter { descriptor in
+            descriptor.width > 0 && descriptor.height > 0 && descriptor.depth > 0 &&
+            descriptor.mipmapLevelCount > 0 && descriptor.arrayLength > 0 &&
+            descriptor.sampleCount > 0 && descriptor.pixelFormat != .invalid
+        }
+        guard !validDescriptors.isEmpty else { return }
+        let ledger = RenderResourceObservationScope.current
+        queue.sync(flags: .barrier) {
+            var requests: [TextureDescriptorContract: (descriptor: MTLTextureDescriptor, count: Int)] = [:]
+            for descriptor in validDescriptors {
+                let key = TextureDescriptorContract(descriptor: descriptor)
+                if let request = requests[key] {
+                    requests[key] = (request.descriptor, request.count + 1)
+                } else {
+                    requests[key] = (descriptor, 1)
+                }
+            }
+            for (key, request) in requests {
+                let neededCount = max(request.count - (cache[key]?.textures.count ?? 0), 0)
+                guard neededCount > 0 else { continue }
+                let size = device.heapTextureSizeAndAlign(descriptor: request.descriptor).size
+                guard size > 0, size <= maxMemoryUsage / request.count else { continue }
+                for _ in 0..<neededCount {
+                    guard let texture = device.makeTexture(descriptor: request.descriptor) else { break }
+                    ledger?.recordPrewarm(texture)
+                    enqueueTextureLocked(texture)
+                }
+            }
+        }
     }
 
     func resetStatistics() {
@@ -628,24 +668,7 @@ final class TexturePool: @unchecked Sendable {
     }
 
     private func allocatedByteSize(of texture: MTLTexture) -> Int {
-        let bytesPerPixel: Int
-        switch texture.pixelFormat {
-        case .r8Unorm, .r8Snorm, .r8Uint, .r8Sint:
-            bytesPerPixel = 1
-        case .rg8Unorm, .rg8Snorm, .rg8Uint, .rg8Sint, .r16Unorm, .r16Snorm, .r16Uint, .r16Sint, .r16Float:
-            bytesPerPixel = 2
-        case .rgba8Unorm, .rgba8Unorm_srgb, .rgba8Snorm, .rgba8Uint, .rgba8Sint,
-             .bgra8Unorm, .bgra8Unorm_srgb, .rg16Unorm, .rg16Snorm, .rg16Uint,
-             .rg16Sint, .rg16Float, .r32Uint, .r32Sint, .r32Float:
-            bytesPerPixel = 4
-        case .rgba16Unorm, .rgba16Snorm, .rgba16Uint, .rgba16Sint, .rgba16Float,
-             .rg32Uint, .rg32Sint, .rg32Float:
-            bytesPerPixel = 8
-        case .rgba32Uint, .rgba32Sint, .rgba32Float:
-            bytesPerPixel = 16
-        default:
-            bytesPerPixel = 4
-        }
+        let bytesPerPixel = texture.pixelFormat.renderBytesPerPixel
         var texelCount = 0
         for level in 0..<texture.mipmapLevelCount {
             let width = max(texture.width >> level, 1)

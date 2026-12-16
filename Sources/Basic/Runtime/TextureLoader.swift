@@ -695,6 +695,9 @@ extension TextureLoader {
         }
         HarbethContext.shared.performanceMonitor.recordTextureCreation(identifier, created: true)
         HarbethContext.shared.performanceMonitor.recordRenderTargetCreation(identifier)
+        if HarbethContext.shared.enablePerformanceMonitor {
+            HarbethContext.shared.performanceMonitor.recordMemoryAllocation(identifier, bytes: texture.allocatedSize, source: "Texture")
+        }
         return texture
     }
 
@@ -723,6 +726,9 @@ extension TextureLoader {
         }
         HarbethContext.shared.performanceMonitor.recordTextureCreation(identifier, created: true)
         HarbethContext.shared.performanceMonitor.recordRenderTargetCreation(identifier)
+        if HarbethContext.shared.enablePerformanceMonitor {
+            HarbethContext.shared.performanceMonitor.recordMemoryAllocation(identifier, bytes: texture.allocatedSize, source: "Texture")
+        }
         return allocator.makeLease(for: texture, logicalExtent: logicalExtent)
     }
 
@@ -730,7 +736,7 @@ extension TextureLoader {
         return try makeTexture(width: Int(size.width), height: Int(size.height), options: options, identifier: identifier)
     }
 
-    private static func makeTextureConfiguration(width: Int, height: Int, options: [Option: Any]?) -> (descriptor: MTLTextureDescriptor, allowsSizeTolerance: Bool) {
+    static func makeTextureConfiguration(width: Int, height: Int, options: [Option: Any]?) -> (descriptor: MTLTextureDescriptor, allowsSizeTolerance: Bool) {
         let opts = options ?? [:]
         let pixelFormat = opts[.texturePixelFormat] as? MTLPixelFormat ?? .rgba8Unorm
         let usage = opts[.textureUsage] as? MTLTextureUsage ?? defaultUsage

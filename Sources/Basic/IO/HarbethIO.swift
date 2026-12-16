@@ -278,7 +278,6 @@ extension HarbethIO {
             return completedSubmissionHandle()
         }
         let program = makeRenderProgram(input: texture)
-        prepareTextureLifecycle(for: program.plan, inputPixelFormat: texture.pixelFormat)
         let operationState = HarbethUncheckedTransfer(value: (io: self, texture: texture, program: program))
         return HarbethContext.shared.submitRenderOperation(
             sourceIdentifier: identifier,
@@ -423,7 +422,6 @@ extension HarbethIO {
     }
 
     private func processBatchedFilters(input: MTLTexture, program: RenderExecutionProgram) throws -> MTLTexture {
-        prepareTextureLifecycle(for: program.plan, inputPixelFormat: input.pixelFormat)
         let commandBuffer = try makeCommandBuffer(for: nil)
         let rendering: RawTextureRendering
         do {
@@ -449,7 +447,7 @@ extension HarbethIO {
     }
 
     private func processInterleavedFilters(input: MTLTexture, program: RenderExecutionProgram) throws -> MTLTexture {
-        prepareTextureLifecycle(for: program.plan, inputPixelFormat: input.pixelFormat)
+        prepareTextureLifecycle(for: program, inputPixelFormat: input.pixelFormat)
         var outputTexture = input
         var ownedOutput: MTLTexture?
         for step in program.steps {
@@ -507,7 +505,8 @@ extension HarbethIO {
             return "\(size.width)x\(size.height)"
         }.joined(separator: ",")
         let sourceFilterFingerprint = filters.chainRecipe.fingerprint
-        let planFilterFingerprint = filters.contains { $0 is C7Blend } ? filters.planningFingerprint : sourceFilterFingerprint
+        let layoutKey = PointwiseFusionPlanner.layoutKey(filters)
+        let planFilterFingerprint = layoutKey ?? (filters.contains { $0 is C7Blend } ? filters.planningFingerprint : sourceFilterFingerprint)
         // 平面解码保持单次请求隔离。全局计划与单条 IO 的已绑定执行程序使用各自的键。
         let planKey: String? = filters.contains { $0 is PreparedYCbCrDecode } ? nil : [
             "filtersPrimitive",
@@ -532,11 +531,12 @@ extension HarbethIO {
             compilationSource: .filtersPrimitive,
             sourceDescriptor: sourceDescriptor,
             planCacheKey: planKey,
-            sourceFilterFingerprint: PointwiseFusionPlanner.canReuseSourceFingerprint(filters) ? sourceFilterFingerprint : nil
+            rebindPointwiseValues: layoutKey != nil,
+            sourceFilterFingerprint: layoutKey != nil ? sourceFilterFingerprint : nil
         )
         if let programKey { executionProgramCache?.store(program, for: programKey) }
         HarbethContext.shared.performanceMonitor.recordPipelineCacheLookup(
-            "renderPlan",
+            cachedProgram == nil ? "renderPlan" : "boundProgram",
             hit: program.reusedCachedPlan
         )
         if HarbethContext.shared.enablePerformanceMonitor {
@@ -557,35 +557,28 @@ extension HarbethIO {
         return program
     }
 
-    func prepareTextureLifecycle(for plan: RenderPlan, inputPixelFormat: MTLPixelFormat) {
-        let reservations = plan.diagnostics.optimizationPlan.prewarmReservations
-        guard reservations.isEmpty == false else { return }
-        // Execution starts immediately after planning, so the reservations must be
-        // materialized synchronously to have a real chance to improve reuse.
-        HarbethContext.shared.prewarmTexturePoolSync(reservations: reservations, fallbackPixelFormat: inputPixelFormat, defaultCount: 1)
+    /// 预热与实际分配共用目标规格，避免把渲染目标预热成无法命中的普通读写纹理。
+    func prepareTextureLifecycle(for program: RenderExecutionProgram, inputPixelFormat: MTLPixelFormat) {
+        guard HarbethContext.shared.textureAllocator.strategy != .heapBacked else { return }
+        let reservations = program.diagnostics.optimizationPlan.prewarmReservations
+        guard !reservations.isEmpty else { return }
+        var stages = Set(reservations.flatMap { $0.stageIndices.prefix($0.count) })
+        var descriptors: [MTLTextureDescriptor] = []
+        for step in program.steps.reversed() where stages.remove(step.stageIndex) != nil {
+            let options = destinationOptions(for: step.filter, sourcePixelFormat: inputPixelFormat)
+            descriptors.append(TextureLoader.makeTextureConfiguration(
+                width: step.outputSize.width, height: step.outputSize.height, options: options
+            ).descriptor)
+        }
+        HarbethContext.shared.prewarmTexturePoolSync(descriptors: descriptors)
     }
 
-    func prewarmDoubleBufferReservations(for plan: RenderPlan, fallbackSize: C7Size, inputPixelFormat: MTLPixelFormat) {
-        let reservations = plan.diagnostics.optimizationPlan.prewarmReservations
-        let effectiveReservations: [RenderTextureReservation]
-        if reservations.isEmpty {
-            effectiveReservations = [
-                RenderTextureReservation(
-                    stageIndices: Array(0..<max(plan.graph.nodes.count, 1)),
-                    size: fallbackSize,
-                    pixelFormat: PixelFormatContract(pixelFormat: inputPixelFormat, preservesInput: false),
-                    reason: .transientReuse,
-                    count: 2
-                )
-            ]
-        } else {
-            effectiveReservations = reservations
-        }
-        HarbethContext.shared.prewarmTexturePoolSync(
-            reservations: effectiveReservations,
-            fallbackPixelFormat: inputPixelFormat,
-            defaultCount: 2
-        )
+    func prewarmPair(width: Int, height: Int, pixelFormat: MTLPixelFormat, usage: MTLTextureUsage) {
+        guard HarbethContext.shared.textureAllocator.strategy != .heapBacked else { return }
+        let descriptor = TextureLoader.makeTextureConfiguration(
+            width: width, height: height, options: [.texturePixelFormat: pixelFormat, .textureUsage: usage]
+        ).descriptor
+        HarbethContext.shared.prewarmTexturePoolSync(descriptors: [descriptor, descriptor])
     }
 
     func groupStrategy(for plan: RenderPlan) -> HarbethIOExecutionStrategy {
@@ -598,46 +591,31 @@ extension HarbethIO {
         bufferPixelFormat ?? sourcePixelFormat
     }
 
-    private func setupBufferPixelFormat(with sourceTexture: MTLTexture) -> MTLPixelFormat {
-        resolvedBufferPixelFormat(sourcePixelFormat: sourceTexture.pixelFormat)
+    private func destinationOptions(for filter: C7FilterProtocol, sourcePixelFormat: MTLPixelFormat) -> [TextureLoader.Option: Any] {
+        var options: [TextureLoader.Option: Any] = [
+            .texturePixelFormat: declaredOutputPixelFormat(for: filter) ?? resolvedBufferPixelFormat(sourcePixelFormat: sourcePixelFormat),
+            .textureUsage: outputTextureUsage(for: filter)
+        ]
+        if let mode = outputTextureStorageMode(for: filter) { options[.textureStorageMode] = mode }
+        return options
     }
 
     private func createDestTexture(with sourceTexture: MTLTexture, filter: C7FilterProtocol) throws -> MTLTexture {
         guard shouldCreateDestinationTexture(for: filter, sourceTexture: sourceTexture) else {
             return sourceTexture
         }
-        let targetPixelFormat = declaredOutputPixelFormat(for: filter) ?? setupBufferPixelFormat(with: sourceTexture)
-        var resize = filter.resize(input: C7Size(texture: sourceTexture))
-        // Calculate target size considering device limits
-        let (deviceMaxWidth, deviceMaxHeight) = Device.makeTexture2DMaxSize(width: resize.width, height: resize.height)
-        resize = C7Size(width: deviceMaxWidth, height: deviceMaxHeight)
-        // Host-side frame sources often use `kCVPixelFormatType_32BGRA`.
-        // Keep the output pixel format aligned with the source to avoid channel mismatch.
-        var options: [TextureLoader.Option: Any] = [
-            .texturePixelFormat: targetPixelFormat,
-            .textureUsage: outputTextureUsage(for: filter)
-        ]
-        if let storageMode = outputTextureStorageMode(for: filter) {
-            options[.textureStorageMode] = storageMode
-        }
+        let resize = filter.resize(input: C7Size(texture: sourceTexture))
+        let options = destinationOptions(for: filter, sourcePixelFormat: sourceTexture.pixelFormat)
         let texture = try TextureLoader.makeTexture(
             width: resize.width,
             height: resize.height,
             options: options,
             identifier: identifier
         )
-        if HarbethContext.shared.enablePerformanceMonitor {
-            if sourceTexture.pixelFormat != targetPixelFormat {
-                HarbethContext.shared.performanceMonitor.recordPixelFormatConversion(
-                    identifier,
-                    from: sourceTexture.pixelFormat,
-                    to: targetPixelFormat
-                )
-            }
-            // Record memory allocation
-            let bytesPerPixel = 4 // RGBA8
-            let memoryBytes = resize.width * resize.height * bytesPerPixel
-            HarbethContext.shared.performanceMonitor.recordMemoryAllocation(identifier, bytes: memoryBytes, source: "Texture")
+        if HarbethContext.shared.enablePerformanceMonitor, sourceTexture.pixelFormat != texture.pixelFormat {
+            HarbethContext.shared.performanceMonitor.recordPixelFormatConversion(
+                identifier, from: sourceTexture.pixelFormat, to: texture.pixelFormat
+            )
         }
         return texture
     }
@@ -647,37 +625,17 @@ extension HarbethIO {
         guard shouldCreateDestinationTexture(for: filter, sourceTexture: sourceTexture) else {
             return nil
         }
-        let targetPixelFormat = declaredOutputPixelFormat(for: filter) ?? setupBufferPixelFormat(with: sourceTexture)
-        var resize = filter.resize(input: C7Size(texture: sourceTexture))
-        let (deviceMaxWidth, deviceMaxHeight) = Device.makeTexture2DMaxSize(width: resize.width, height: resize.height)
-        resize = C7Size(width: deviceMaxWidth, height: deviceMaxHeight)
-        var options: [TextureLoader.Option: Any] = [
-            .texturePixelFormat: targetPixelFormat,
-            .textureUsage: outputTextureUsage(for: filter)
-        ]
-        if let storageMode = outputTextureStorageMode(for: filter) {
-            options[.textureStorageMode] = storageMode
-        }
+        let resize = filter.resize(input: C7Size(texture: sourceTexture))
+        let options = destinationOptions(for: filter, sourcePixelFormat: sourceTexture.pixelFormat)
         let lease = try TextureLoader.makeTextureLease(
             width: resize.width,
             height: resize.height,
             options: options,
             identifier: identifier
         )
-        if HarbethContext.shared.enablePerformanceMonitor {
-            if sourceTexture.pixelFormat != targetPixelFormat {
-                HarbethContext.shared.performanceMonitor.recordPixelFormatConversion(
-                    identifier,
-                    from: sourceTexture.pixelFormat,
-                    to: targetPixelFormat
-                )
-            }
-            let bytesPerPixel = 4
-            let memoryBytes = resize.width * resize.height * bytesPerPixel
-            HarbethContext.shared.performanceMonitor.recordMemoryAllocation(
-                identifier,
-                bytes: memoryBytes,
-                source: "TextureLease"
+        if HarbethContext.shared.enablePerformanceMonitor, sourceTexture.pixelFormat != lease.texture.pixelFormat {
+            HarbethContext.shared.performanceMonitor.recordPixelFormatConversion(
+                identifier, from: sourceTexture.pixelFormat, to: lease.texture.pixelFormat
             )
         }
         return lease
@@ -757,7 +715,7 @@ extension HarbethIO {
         }
     }
 
-    private func encodeFilter(
+    func encodeFilter(
         input texture: MTLTexture,
         filter: C7FilterProtocol,
         destination destTexture: MTLTexture,
@@ -784,6 +742,7 @@ extension HarbethIO {
     }
 
     func singleBuffer(input: MTLTexture, program: RenderExecutionProgram, commandBuffer: MTLCommandBuffer) throws -> RawTextureRendering {
+        prepareTextureLifecycle(for: program, inputPixelFormat: input.pixelFormat)
         var currentTexture = input
         var allocatedTextures: [MTLTexture] = []
         do {
@@ -808,14 +767,9 @@ extension HarbethIO {
 
     func shouldUseDoubleBuffer(input: MTLTexture, program: RenderExecutionProgram, minimumFilterCount: Int) -> Bool {
         let filters = program.filters
-        guard renderProfile.enablesDoubleBuffer, filters.count >= minimumFilterCount,
+        guard renderProfile.enablesDoubleBuffer, filters.count >= max(2, minimumFilterCount),
               program.plan.containsBoundary == false,
-              filters.contains(where: { $0 is C7MetalCommandEncodingProtocol }) == false,
-              filters.allSatisfy({ filter in
-                  let contract = filter.resolvedOutputContract
-                  return filter.destinationTextureContract == FilterDestinationTextureContract()
-                      && contract == RenderOutputContract(inputAlphaExpectation: contract.inputAlphaExpectation, alpha: contract.alpha)
-              }),
+              filters.allSatisfy(RenderExecutionCompiler.supportsPairedTarget),
               program.steps.dropLast().allSatisfy({ $0.lifecycleAction.isTransient }) else {
             return false
         }
@@ -862,14 +816,8 @@ extension HarbethIO {
             if filter.destinationTextureContract.usage.contains(.renderTarget) { return true }
             return false
         }
-        if requiresRenderTarget == false {
-            prewarmDoubleBufferReservations(
-                for: program.plan,
-                fallbackSize: C7Size(width: width, height: height),
-                inputPixelFormat: pixelFormat
-            )
-        }
         let doubleBufferUsage: MTLTextureUsage = requiresRenderTarget ? [.shaderRead, .shaderWrite, .renderTarget] : [.shaderRead, .shaderWrite]
+        prewarmPair(width: width, height: height, pixelFormat: pixelFormat, usage: doubleBufferUsage)
         let textureA = try TextureLoader.makeTexture(
             width: width,
             height: height,

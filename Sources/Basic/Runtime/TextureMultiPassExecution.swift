@@ -117,23 +117,8 @@ private extension TextureMultiPassExecutor {
     }
 
     func estimatedByteCount(source: MTLTexture, output: MTLTexture, passCount: Int) -> Int {
-        let sourceBytes = source.width * source.height * bytesPerPixel(for: source.pixelFormat)
-        let outputBytes = output.width * output.height * bytesPerPixel(for: output.pixelFormat)
+        let sourceBytes = source.width * source.height * source.pixelFormat.renderBytesPerPixel
+        let outputBytes = output.width * output.height * output.pixelFormat.renderBytesPerPixel
         return sourceBytes + outputBytes * max(passCount, 0)
-    }
-
-    func bytesPerPixel(for pixelFormat: MTLPixelFormat) -> Int {
-        switch pixelFormat {
-        case .rgba16Float, .bgra10_xr, .bgr10_xr, .rgb10a2Unorm:
-            return 8
-        case .rgba32Float:
-            return 16
-        case .r16Float, .rg16Float, .r16Unorm, .rg16Unorm:
-            return pixelFormat == .r16Float || pixelFormat == .r16Unorm ? 2 : 4
-        case .r32Float:
-            return 4
-        default:
-            return 4
-        }
     }
 }

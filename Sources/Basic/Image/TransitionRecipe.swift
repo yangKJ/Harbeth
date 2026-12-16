@@ -107,7 +107,7 @@ public enum TransitionKernelDescriptor {
 }
 
 private func stableTransitionFloatDescription(_ value: Float) -> String {
-    String(format: "%.6f", locale: Locale(identifier: "en_US_POSIX"), value)
+    String(format: "%.6f", locale: Locale(identifier: "en_US_POSIX"), value) + "#\(value.bitPattern)"
 }
 
 func sanitizedTransitionFloat(_ value: Float, fallback: Float, range: ClosedRange<Float>) -> Float {

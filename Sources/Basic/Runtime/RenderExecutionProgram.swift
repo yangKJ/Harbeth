@@ -33,6 +33,7 @@ struct RenderExecutionProgram: @unchecked Sendable {
     let steps: [RenderExecutionStep]
     let fingerprint: String
     let reusedCachedPlan: Bool
+    private(set) var reusedBoundProgram = false
 
     var diagnostics: RenderPlanDiagnostics { plan.diagnostics }
 }
@@ -73,7 +74,8 @@ final class RenderExecutionProgramCache: @unchecked Sendable {
             plan: program.plan,
             steps: program.steps,
             fingerprint: program.fingerprint,
-            reusedCachedPlan: true
+            reusedCachedPlan: true,
+            reusedBoundProgram: true
         )
     }
 
@@ -85,6 +87,14 @@ final class RenderExecutionProgramCache: @unchecked Sendable {
 }
 
 enum RenderExecutionCompiler {
+    static func supportsPairedTarget(_ filter: C7FilterProtocol) -> Bool {
+        guard !(filter is C7MetalCommandEncodingProtocol), filter.destinationTextureContract == FilterDestinationTextureContract() else {
+            return false
+        }
+        let contract = filter.resolvedOutputContract
+        return contract == RenderOutputContract(inputAlphaExpectation: contract.inputAlphaExpectation, alpha: contract.alpha)
+    }
+
     static func texturePlanningFingerprint(_ texture: MTLTexture) -> String {
         "\(texture.width)x\(texture.height)x\(texture.depth)|format=\(texture.pixelFormat.rawValue)|type=\(texture.textureType.rawValue)|samples=\(texture.sampleCount)"
     }
@@ -103,9 +113,11 @@ enum RenderExecutionCompiler {
         imageGraph: ImageGraph? = nil,
         graphOptimizationDecisions: [String] = [],
         planCacheKey: String? = nil,
+        rebindPointwiseValues: Bool = false,
         preparedPlan: RenderPlan? = nil,
         sourceFilterFingerprint: String? = nil,
-        inputAlphaType: AlphaType? = nil
+        inputAlphaType: AlphaType? = nil,
+        preparationCost: (bytes: Int, count: Int) = (0, 0)
     ) -> RenderExecutionProgram {
         let alphaFilters = inputAlphaType.map { FilterAlphaPlan(filters: filters, inputType: $0).filters } ?? filters
         let samplerPlan = SamplerExecutionAdapter.makePlan(
@@ -128,7 +140,8 @@ enum RenderExecutionCompiler {
                 sourceDescriptor: sourceDescriptor,
                 auxiliaryInputDescriptor: auxiliaryInputDescriptor,
                 imageGraph: imageGraph,
-                graphOptimizationDecisions: graphOptimizationDecisions
+                graphOptimizationDecisions: graphOptimizationDecisions,
+                preparationCost: preparationCost
             )
         }
 
@@ -136,6 +149,9 @@ enum RenderExecutionCompiler {
             ? planCacheKey.flatMap { HarbethContext.shared.cachedRenderPlan(for: $0) }
             : nil
         var plan = preparedPlan ?? cachedPlan ?? compilePlan()
+        if rebindPointwiseValues, let cachedPlan {
+            plan = cachedPlan.bindingPointwiseValues(executionFilters)
+        }
         var reusedCachedPlan = cachedPlan != nil
         if isStructurallyCompatible(
             plan: plan,

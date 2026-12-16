@@ -100,6 +100,10 @@ public struct RenderResourceObservation: Sendable, Codable, Equatable, Hashable 
     public let heapBackedAllocationCount: Int
     public let allocatedBytes: Int
     public let reusedBytes: Int
+    /// 本次请求同时借用的池纹理与直接分配纹理的最高字节数。旧报告缺少此项。
+    public let peakLiveTextureBytes: Int?
+    /// 仅为本次预热新建的纹理。随后从池取出仍记为复用，不能再次累加。
+    public let prewarmedBytes: Int?
 }
 
 public struct RenderResourceReport: Sendable, Codable, Equatable, Hashable {
@@ -117,13 +121,21 @@ public struct RenderResourceResult<Output> {
     }
 }
 
+extension RenderPlanDiagnostics {
+    /// 同一目标在命令缓冲区内交替写入时，逻辑步骤仍保留，物理预算只计一次。
+    var physicalTextureCount: Int {
+        let logical = optimizationPlan.intermediateTextureCount + optimizationPlan.persistentOutputCount
+        return nodes.reduce(logical) { $0 - ($1.sharesLaterTarget == true ? 1 : 0) }
+    }
+}
+
 public extension RenderRequest {
     var resourceEstimate: RenderResourceEstimate {
         let plan = diagnostics.optimizationPlan
         return RenderResourceEstimate(
             transientBytes: plan.estimatedTransientByteCount,
             persistentBytes: plan.estimatedPersistentByteCount,
-            textureCount: plan.intermediateTextureCount + plan.persistentOutputCount,
+            textureCount: diagnostics.physicalTextureCount,
             stageCount: diagnostics.stageCount
         )
     }
@@ -190,6 +202,27 @@ final class RenderResourceLedger: @unchecked Sendable {
     private var heapBackedAllocationCount = 0
     private var allocatedBytes = 0
     private var reusedBytes = 0
+    private var liveTextures: [ObjectIdentifier: Int] = [:]
+    private var liveBytes = 0
+    private var peakBytes = 0
+    private var prewarmedBytes = 0
+
+    private func startUse(_ texture: MTLTexture) {
+        let bytes = max(texture.allocatedSize, 0)
+        let previous = liveTextures.updateValue(bytes, forKey: ObjectIdentifier(texture)) ?? 0
+        liveBytes += bytes - previous
+        peakBytes = max(peakBytes, liveBytes)
+    }
+
+    func recordReturn(_ texture: MTLTexture) {
+        lock.withLock {
+            liveBytes -= liveTextures.removeValue(forKey: ObjectIdentifier(texture)) ?? 0
+        }
+    }
+
+    func recordPrewarm(_ texture: MTLTexture) {
+        lock.withLock { prewarmedBytes += max(texture.allocatedSize, 0) }
+    }
 
     func recordRequest() {
         lock.withLock { textureRequestCount += 1 }
@@ -197,6 +230,7 @@ final class RenderResourceLedger: @unchecked Sendable {
 
     func recordAllocation(texture: MTLTexture, heapBacked: Bool) {
         lock.withLock {
+            startUse(texture)
             allocationCount += 1
             heapBackedAllocationCount += heapBacked ? 1 : 0
             allocatedBytes += max(texture.allocatedSize, 0)
@@ -205,6 +239,7 @@ final class RenderResourceLedger: @unchecked Sendable {
 
     func recordReuse(texture: MTLTexture) {
         lock.withLock {
+            startUse(texture)
             reuseCount += 1
             reusedBytes += max(texture.allocatedSize, 0)
         }
@@ -218,7 +253,9 @@ final class RenderResourceLedger: @unchecked Sendable {
                 reuseCount: reuseCount,
                 heapBackedAllocationCount: heapBackedAllocationCount,
                 allocatedBytes: allocatedBytes,
-                reusedBytes: reusedBytes
+                reusedBytes: reusedBytes,
+                peakLiveTextureBytes: peakBytes,
+                prewarmedBytes: prewarmedBytes
             )
         }
     }

@@ -76,6 +76,26 @@ public struct TextureRegionContext: Sendable, Equatable {
         return try expandingReadRegion(by: radius)
     }
 
+    /// 从输出写回范围反推出同坐标输入的读取上下文。
+    ///
+    /// 仅当输入与输出使用相同的全局画布时成立；未知映射和全局依赖仍拒绝推导。
+    public func inputReadContext(
+        forInputLogicalExtent inputLogicalExtent: CGRect,
+        footprint: SamplingFootprint
+    ) throws -> TextureRegionContext {
+        guard Self.isFinite(inputLogicalExtent), inputLogicalExtent == logicalExtent else {
+            throw HarbethError.textureSizeMismatch
+        }
+        let inputBase = try TextureRegionContext(
+            logicalExtent: inputLogicalExtent,
+            readRegion: writeRegion,
+            writeRegion: writeRegion,
+            globalOrigin: globalOrigin
+        )
+        guard !writeRegion.isEmpty else { return inputBase }
+        return try inputBase.expandingReadRegion(for: footprint)
+    }
+
     private static func isFinite(_ rect: CGRect) -> Bool {
         rect.origin.x.isFinite && rect.origin.y.isFinite &&
             rect.size.width.isFinite && rect.size.height.isFinite

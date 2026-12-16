@@ -63,7 +63,7 @@ public struct PerspectiveTransform: Equatable, Sendable {
 }
 
 private func stableFloatDescription(_ value: Float) -> String {
-    String(format: "%.6f", locale: Locale(identifier: "en_US_POSIX"), value)
+    String(format: "%.6f", locale: Locale(identifier: "en_US_POSIX"), value) + "#\(value.bitPattern)"
 }
 
 extension RenderTransform3D {

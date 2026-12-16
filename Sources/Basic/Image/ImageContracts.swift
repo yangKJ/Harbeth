@@ -1559,6 +1559,18 @@ public struct PixelBufferContract: Sendable, Codable, Equatable, Hashable {
 }
 
 extension MTLPixelFormat {
+    /// 未对齐的单像素负载。实际分配量由纹理自身报告。
+    var renderBytesPerPixel: Int {
+        switch self {
+        case .r8Unorm, .r8Snorm, .r8Uint, .r8Sint, .a8Unorm: return 1
+        case .r16Float, .r16Unorm, .r16Snorm, .r16Uint, .r16Sint, .rg8Unorm, .rg8Snorm, .rg8Uint, .rg8Sint: return 2
+        case .rgba16Float, .rgba16Unorm, .rgba16Snorm, .rgba16Uint, .rgba16Sint,
+             .rg32Float, .rg32Uint, .rg32Sint, .bgra10_xr, .bgra10_xr_srgb: return 8
+        case .rgba32Float, .rgba32Uint, .rgba32Sint: return 16
+        default: return 4
+        }
+    }
+
     var isHighPrecision: Bool {
         switch self {
         case .rgba16Float, .rgba32Float, .r16Float, .rg16Float, .r32Float, .rg32Float:

@@ -602,7 +602,8 @@ extension ImageNode {
                     profile: profile,
                     derivative: effectiveDerivative,
                     samplerDescriptor: activeSamplerDescriptor,
-                    executionIdentifier: executionIdentifier ?? "ImageNode.PreparedLayerComposite"
+                    executionIdentifier: executionIdentifier ?? "ImageNode.PreparedLayerComposite",
+                    sources: sources
                 )
             }
             executionFingerprint = [diagnostics.graphFingerprint, recipe.fingerprint].joined(separator: "|")
@@ -1584,16 +1585,20 @@ extension ImageNode: ImagePromise {
         // 规划也按输入依赖迭代展开；父节点的编译栈帧只在其输入就绪后出现。
         while true {
             let sampler = samplerOverride ?? node.resolvedSamplerDescriptor
-            let textureFingerprint = node.texturePlanFingerprint
+            let texturePlan = node.texturePlanIdentity
             let cacheKey = ImageNode.makeRenderPlanCacheKey(
-                nodeFingerprint: textureFingerprint ?? node.nodeFingerprint(sources: sources),
+                nodeFingerprint: texturePlan?.key ?? node.nodeFingerprint(sources: sources),
                 profile: profile,
                 derivative: nextDerivative ?? profile.defaultDerivativeSpec,
                 samplerDescriptor: sampler
             )
             if let cached = HarbethContext.shared.cachedRenderPlan(for: cacheKey) {
                 HarbethContext.shared.performanceMonitor.recordPipelineCacheLookup("renderPlan", hit: true)
-                inputPlan = cached
+                if let filters = texturePlan?.pointwiseFilters {
+                    inputPlan = cached.bindingPointwiseValues(PointwiseFusionPlanner.makeExecutionFilters(filters))
+                } else {
+                    inputPlan = cached
+                }
                 break
             }
             HarbethContext.shared.performanceMonitor.recordPipelineCacheLookup("renderPlan", hit: false)
@@ -1603,7 +1608,7 @@ extension ImageNode: ImagePromise {
                 derivative: nextDerivative,
                 samplerDescriptor: sampler,
                 cacheKey: cacheKey,
-                sharesTexturePlan: textureFingerprint != nil,
+                sharesTexturePlan: texturePlan != nil,
                 optimization: optimization
             ))
             guard let input = node.renderPlanInput(
@@ -1892,7 +1897,8 @@ extension ImageNode: ImagePromise {
             plan = try recipe.makeRenderPlan(
                 profile: profile,
                 derivative: derivative,
-                samplerDescriptor: activeSamplerDescriptor
+                samplerDescriptor: activeSamplerDescriptor,
+                sources: sources
             )
         case .edit, .cachePolicy, .samplerDescriptor:
             preconditionFailure("递归编辑节点与包装节点必须先经过轻量规划分派。")
@@ -2034,7 +2040,8 @@ extension ImageNode: ImagePromise {
             return try recipe.makeRenderRecipe(
                 profile: profile,
                 derivative: derivative,
-                samplerDescriptor: sampler
+                samplerDescriptor: sampler,
+                preparedPlan: preparedPlan
             )
         case .cachePolicy(let input, let policy):
             let base = try input.makeRenderRecipe(
@@ -2105,8 +2112,9 @@ extension ImageNode: ImagePromise {
         return (input, groups)
     }
 
-    private func flattenedFilterRoute() -> (input: ImageNode, filters: [C7FilterProtocol]) {
+    func flattenedFilterRoute() -> (input: ImageNode, filters: [C7FilterProtocol]) {
         let route = groupedFilterRoute()
+        if route.groups.count == 1 { return (route.input, route.groups[0]) }
         return (route.input, route.groups.reversed().flatMap { $0 })
     }
 
@@ -2311,11 +2319,15 @@ extension ImageNode: ImagePromise {
     }
 
     /// 直接纹理链的规划只依赖主纹理规格，结果身份继续绑定实际来源。
-    private var texturePlanFingerprint: String? {
+    private var texturePlanIdentity: (key: String, pointwiseFilters: [C7FilterProtocol]?)? {
         let route = groupedFilterRoute()
         guard case .source(let source) = route.input.storage, case .texture(let texture) = source else { return nil }
         var size = C7Size(texture: texture)
         var components = ["texturePlan", source.descriptor.fingerprint, RenderExecutionCompiler.texturePlanningFingerprint(texture)]
+        if route.groups.count == 1, let filters = route.groups.first, let key = PointwiseFusionPlanner.layoutKey(filters) {
+            components.append(key)
+            return (components.joined(separator: "|"), filters)
+        }
         for filters in route.groups.reversed() {
             components.append(filters.planningFingerprint)
             for filter in filters {
@@ -2323,7 +2335,7 @@ extension ImageNode: ImagePromise {
                 components.append("\(size.width)x\(size.height)")
             }
         }
-        return components.joined(separator: "|")
+        return (components.joined(separator: "|"), nil)
     }
 
     var nodeFingerprint: String { nodeFingerprint(sources: nil) }
@@ -2362,7 +2374,7 @@ extension ImageNode: ImagePromise {
                 fingerprint(recipe.from),
                 fingerprint(recipe.to),
                 recipe.kernel.fingerprint,
-                "progress=\(String(format: "%.6f", locale: Locale(identifier: "en_US_POSIX"), recipe.progress))",
+                "progress=\(recipe.progress.bitPattern)",
                 recipe.derivative.fingerprint,
             ].joined(separator: "|")
         case .layerComposite(let recipe):

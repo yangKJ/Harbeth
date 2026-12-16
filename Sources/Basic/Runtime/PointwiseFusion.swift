@@ -36,7 +36,7 @@ struct C7FusedPointOperations: C7FilterProtocol, FusedKernelProtocol {
 
     let kernelParameterBindings: [KernelParameterBinding]
 
-    /// 仅专门化六种操作按固定顺序组成的子序列，最多 57 种；数值不进入变体键。
+    /// 七种操作中选择 2 至 6 种严格递增的子序列，共 119 种，数值不进入变体键。
     /// 其余顺序和重复操作继续使用通用内核，避免管线变体随配方无界增长。
     var computeKernelFunctionConstants: [KernelFunctionConstantDescriptor] {
         guard usesSpecializedKernel else { return [] }
@@ -91,9 +91,16 @@ struct C7FusedPointOperations: C7FilterProtocol, FusedKernelProtocol {
 enum PointwiseFusionPlanner {
     static let maximumOperationCount = 16
 
-    static func canReuseSourceFingerprint(_ filters: [C7FilterProtocol]) -> Bool {
-        // 仅内置纯点运算允许提前复用；其他滤镜可能在尺寸准备时更新参数。
-        filters.allSatisfy { operation(for: $0) != nil }
+    /// 只有白名单内的值类型点运算可以用操作顺序替代参数值。分组、采样和输出规格由调用处隔离。
+    static func layoutKey(_ filters: [C7FilterProtocol]) -> String? {
+        guard !filters.isEmpty else { return nil }
+        var kinds = [UInt8]()
+        kinds.reserveCapacity(filters.count)
+        for filter in filters {
+            guard let kind = operation(for: filter)?.kind else { return nil }
+            kinds.append(UInt8(ascii: "0") + UInt8(kind.rawValue))
+        }
+        return "point-layout:" + String(decoding: kinds, as: UTF8.self)
     }
 
     static func makeExecutionFilters(_ filters: [C7FilterProtocol]) -> [C7FilterProtocol] {

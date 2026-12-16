@@ -45,6 +45,21 @@ final class TexturePoolIndexRegressionTests: XCTestCase {
         XCTAssertTrue(pool.dequeueExactTexture(width: 8, height: 8, pixelFormat: .rgba8Unorm) === texture)
     }
 
+    func testDescriptorPrewarmSkipsInvalidAndReusesCompleteContract() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let pool = TexturePool(device: device, maxMemoryUsage: 8 * 1024 * 1024)
+        let descriptor = descriptor(device: device, width: 9, height: 7)
+        let invalid = MTLTextureDescriptor()
+        invalid.pixelFormat = .invalid
+        descriptor.usage = [.shaderRead, .shaderWrite, .renderTarget]
+        pool.prewarmTexturePoolSync(descriptors: [descriptor])
+        pool.prewarmTexturePoolSync(descriptors: [descriptor, descriptor, invalid])
+        XCTAssertEqual(pool.statistics.currentTextureCount, 2)
+        XCTAssertNotNil(pool.dequeueTexture(matching: descriptor, allowsSizeTolerance: false))
+        XCTAssertNotNil(pool.dequeueTexture(matching: descriptor, allowsSizeTolerance: false))
+        XCTAssertNil(pool.dequeueTexture(matching: descriptor, allowsSizeTolerance: false))
+    }
+
     func testMultipleTexturesAndBudgetEvictionKeepStatisticsConservative() throws {
         let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
         let pool = TexturePool(device: device, maxMemoryUsage: 1024)

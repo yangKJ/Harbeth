@@ -87,7 +87,7 @@ public struct LayerProgrammableBlend: Sendable, Codable, Equatable, Hashable {
         )
         return [
             "function=\(functionName)",
-            "intensity=\(String(format: "%.4f", intensity))",
+            "intensity=\(intensity.bitPattern)",
             identity.librarySource.fingerprint,
             "constants=\(constantsFingerprint.isEmpty ? "none" : constantsFingerprint)"
         ].joined(separator: "|")
@@ -306,7 +306,7 @@ public struct ImageLayer {
         if let maskSource {
             maskFingerprint = MaskSource.recipe(maskSource).fingerprintLabel
         } else if let mask {
-            maskFingerprint = Self.maskFingerprint(mask)
+            maskFingerprint = mask.graphDescriptor.fingerprint
         } else {
             maskFingerprint = "none"
         }
@@ -315,7 +315,7 @@ public struct ImageLayer {
         if let compositingMaskSource {
             compositingMaskFingerprint = MaskSource.recipe(compositingMaskSource).fingerprintLabel
         } else if let compositingMask {
-            compositingMaskFingerprint = Self.maskFingerprint(compositingMask)
+            compositingMaskFingerprint = compositingMask.graphDescriptor.fingerprint
         } else {
             compositingMaskFingerprint = "none"
         }
@@ -324,17 +324,17 @@ public struct ImageLayer {
             frameFingerprint,
             contentRegionFingerprint,
             "layout=\(layoutUnit.rawValue)",
-            "opacity=\(String(format: "%.4f", opacity))",
+            "opacity=\(opacity.bitPattern)",
             "blend=\(blendMode.rawValue)",
             "transform=\(transform.fingerprint)",
             "flip=\(flipOptions.fingerprint)",
-            "rotation=\(String(format: "%.4f", rotation))",
+            "rotation=\(String(format: "%.4f", locale: Locale(identifier: "en_US_POSIX"), rotation))#\(rotation.bitPattern)",
             "tint=\(tintFingerprint)",
             "filters=\(filterFingerprint)",
             "mask=\(maskFingerprint)",
             "compositingMask=\(compositingMaskFingerprint)",
             "programmableBlend=\(programmableBlend?.fingerprint ?? "none")",
-            "corner=\(String(format: "%.4f", cornerRadius))",
+            "corner=\(cornerRadius.bitPattern)",
             "cornerCurve=\(cornerCurve.rawValue)",
             "samples=\(rasterSampleCount)"
         ].joined(separator: "|")
@@ -347,7 +347,15 @@ public struct ImageLayer {
     }
 
     private static func stableFloatDescription(_ value: Double) -> String {
-        String(format: "%.4f", value)
+        "f64:\(value.bitPattern)"
+    }
+
+    func preparationFilters(inputSize: C7Size) -> [C7FilterProtocol] {
+        var value = transform
+        if rotation.truncatingRemainder(dividingBy: 360) != 0 { value.rotationDegrees += rotation }
+        if flipOptions.horizontal { value.mirrorsHorizontally.toggle() }
+        if flipOptions.vertical { value.flipsVertically.toggle() }
+        return value.makeFilters(inputSize: inputSize) + filters
     }
 
     func resolvedMaskDescriptor() throws -> MaskDescriptor? {
@@ -398,16 +406,6 @@ public struct ImageLayer {
         let height = min(max(standardized.height, 0), 1 - y)
         return CGRect(x: x, y: y, width: width, height: height)
     }
-
-    private static func maskFingerprint(_ descriptor: MaskDescriptor) -> String {
-        [
-            "component=\(descriptor.component.rawValue)",
-            "blend=\(descriptor.blendMode.rawValue)",
-            "invert=\(descriptor.invert ? 1 : 0)",
-            "opacity=\(String(format: "%.4f", descriptor.opacity))",
-            "feather=\(descriptor.featherPolicy.amount)"
-        ].joined(separator: ",")
-    }
 }
 
 public struct LayerCompositeRecipe {
@@ -437,7 +435,7 @@ public struct LayerCompositeRecipe {
         [
             "layers=\(layers.map(\.fingerprint).joined(separator: "||"))",
             "profile=\(profile)",
-            "derivative=\(derivative.name)",
+            "derivative=\(derivative.fingerprint)",
             outputContract.fingerprint
         ].joined(separator: "|")
     }
@@ -448,8 +446,9 @@ public struct LayerCompositeRecipe {
 
     func makeRenderRecipe(profile: RenderProfile? = nil,
                           derivative: ImageDerivativeSpec? = nil,
-                          samplerDescriptor: ImageSamplerDescriptor = .default) throws -> RenderRecipe {
-        let plan = try makeRenderPlan(
+                          samplerDescriptor: ImageSamplerDescriptor = .default,
+                          preparedPlan: RenderPlan? = nil) throws -> RenderRecipe {
+        let plan = try preparedPlan ?? makeRenderPlan(
             profile: profile,
             derivative: derivative,
             samplerDescriptor: samplerDescriptor
@@ -514,32 +513,34 @@ public struct LayerCompositeRecipe {
 extension LayerCompositeRecipe {
     func makeRenderPlan(profile: RenderProfile? = nil,
                         derivative: ImageDerivativeSpec? = nil,
-                        samplerDescriptor: ImageSamplerDescriptor = .default) throws -> RenderPlan {
+                        samplerDescriptor: ImageSamplerDescriptor = .default,
+                        sources: ImageNodeSourcePreparation = ImageNodeSourcePreparation()) throws -> RenderPlan {
         let effectiveProfile = profile ?? self.profile
-        let backgroundSize: C7Size
-        let placeholderTexture: MTLTexture
-        if let size = background.resolvedSizeHint {
-            backgroundSize = size
-            placeholderTexture = try background.makeTexture()
-        } else {
-            let backgroundTexture = try background.makeTexture()
-            backgroundSize = C7Size(texture: backgroundTexture)
-            placeholderTexture = backgroundTexture
-        }
-        let layerPreparationFilters = layers.flatMap { layer -> [C7FilterProtocol] in
-            var layerTransform = layer.transform
-            if layer.rotation.truncatingRemainder(dividingBy: 360) != 0 {
-                layerTransform.rotationDegrees += layer.rotation
+        let placeholderTexture = try sources.texture(for: background)
+        let backgroundSize = background.resolvedSizeHint ?? C7Size(texture: placeholderTexture)
+        var layerPreparationFilters: [C7FilterProtocol] = []
+        var preparationBytes = 0
+        var preparationCount = 0
+        for layer in layers {
+            let needsPreparation = !layer.transform.isIdentity || !layer.filters.isEmpty
+                || layer.rotation != 0 || layer.flipOptions.horizontal || layer.flipOptions.vertical
+            guard needsPreparation || layer.programmableBlend != nil else { continue }
+            let size = try layer.content.resolvedSizeHint ?? C7Size(texture: sources.texture(for: layer.content))
+            let preparation = layer.preparationFilters(inputSize: size)
+            if !preparation.isEmpty {
+                layerPreparationFilters += preparation
+                let program = RenderExecutionCompiler.compile(
+                    filters: preparation, inputSize: size, profile: effectiveProfile,
+                    samplerDescriptor: samplerDescriptor, sourceDescriptor: layer.content.descriptor
+                )
+                let cost = program.diagnostics.optimizationPlan
+                preparationBytes += cost.estimatedTransientByteCount + cost.estimatedPersistentByteCount
+                preparationCount += program.diagnostics.physicalTextureCount
             }
-            if layer.flipOptions.horizontal {
-                layerTransform.mirrorsHorizontally.toggle()
+            if layer.programmableBlend != nil {
+                preparationBytes += backgroundSize.width * backgroundSize.height * placeholderTexture.pixelFormat.renderBytesPerPixel
+                preparationCount += 1
             }
-            if layer.flipOptions.vertical {
-                layerTransform.flipsVertically.toggle()
-            }
-            return layerTransform.makeFilters(
-                inputSize: C7Size(texture: placeholderTexture)
-            ) + layer.filters
         }
         let filters = try layers.flatMap { layer -> [C7FilterProtocol] in
             let resolvedMask = try layer.resolvedMaskDescriptor()
@@ -578,7 +579,8 @@ extension LayerCompositeRecipe {
             compilationSource: .layerComposite,
             outputContract: outputContract,
             samplerDescriptor: samplerDescriptor,
-            sourceDescriptor: background.descriptor
+            sourceDescriptor: background.descriptor,
+            preparationCost: (preparationBytes, preparationCount)
         ).plan
         let preparationCoverage = SamplerExecutionAdapter.coverage(
             for: layerPreparationFilters,
@@ -592,9 +594,10 @@ extension LayerCompositeRecipe {
     func makeTexture(profile: RenderProfile? = nil,
                      derivative: ImageDerivativeSpec? = nil,
                      samplerDescriptor: ImageSamplerDescriptor = .default,
-                     executionIdentifier: String? = nil) throws -> MTLTexture {
+                     executionIdentifier: String? = nil,
+                     sources: ImageNodeSourcePreparation = ImageNodeSourcePreparation()) throws -> MTLTexture {
         let effectiveProfile = profile ?? self.profile
-        var current = try background.makeTexture()
+        var current = try sources.texture(for: background)
         guard layers.isEmpty == false else {
             return try resizeTextureIfNeeded(
                 current,
@@ -621,21 +624,19 @@ extension LayerCompositeRecipe {
         }
 
         do {
+            // 连续普通图层使用同一线性程序，按实际相邻读写交替使用两张目标纹理。
+            var pending: [C7FilterProtocol] = []
+            func flushLayers() throws {
+                guard !pending.isEmpty else { return }
+                current = try encode(current, filters: pending)
+                pending.removeAll(keepingCapacity: true)
+            }
             for layer in layers {
-                var layerTexture = try layer.content.makeTexture()
+                var layerTexture = try sources.texture(for: layer.content)
                 let resolvedMask = try layer.resolvedMaskDescriptor()
                 let resolvedCompositingMask = try layer.resolvedCompositingMaskDescriptor()
-                var layerTransform = layer.transform
-                if layer.rotation.truncatingRemainder(dividingBy: 360) != 0 {
-                    layerTransform.rotationDegrees += layer.rotation
-                }
-                if layer.flipOptions.horizontal {
-                    layerTransform.mirrorsHorizontally.toggle()
-                }
-                if layer.flipOptions.vertical {
-                    layerTransform.flipsVertically.toggle()
-                }
-                let layerFilters = layerTransform.makeFilters(inputSize: C7Size(texture: layerTexture)) + layer.filters
+                let layerFilters = layer.preparationFilters(inputSize: C7Size(texture: layerTexture))
+                if !layerFilters.isEmpty || layer.programmableBlend != nil { try flushLayers() }
                 let adaptedLayerFilters = SamplerExecutionAdapter.adapt(filters: layerFilters, samplerDescriptor: samplerDescriptor)
                 layerTexture = try encode(layerTexture, filters: adaptedLayerFilters)
                 if let programmableBlend = layer.programmableBlend {
@@ -676,7 +677,16 @@ extension LayerCompositeRecipe {
                     cornerCurve: layer.cornerCurve,
                     tintColor: layer.tintColor
                 )
-                current = try encode(current, filters: [composite])
+                pending.append(composite)
+            }
+            try flushLayers()
+            // 输出合同无需另做转换时，末步缩放可与图层共用提交，保持原来的先合成后缩放顺序。
+            if outputContract == .preserveInput {
+                let size = C7Size(texture: current)
+                let target = (derivative ?? self.derivative).resolvedOutputSize(for: size)
+                if target != size {
+                    current = try encode(current, filters: [C7Resize(width: Float(target.width), height: Float(target.height))])
+                }
             }
             try commandBuffer.commitAndWaitUntilCompleted(identifier: identifier)
         } catch {
@@ -686,6 +696,7 @@ extension LayerCompositeRecipe {
         }
         recycleEncodedTextures(allocatedTextures.filter { $0 !== current })
         HarbethContext.shared.recycleCommandBuffer(commandBuffer)
+        if outputContract == .preserveInput { return current }
         var postProcessingTextures = [current]
         do {
             let contracted = try ImageNode.applyOutputContractIfNeeded(

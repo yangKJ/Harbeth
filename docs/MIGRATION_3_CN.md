@@ -152,7 +152,7 @@ let admission = request.resourceAdmission
 let result = try request.renderFrameWithResourceReport()
 ```
 
-预算拒绝发生在纹理分配前，并抛出带稳定诊断码的 `RenderResourceBudgetError`。`resourceEstimate` 是编译期估算；`result.report.observation` 是 allocator 对 allocation、reuse、heap allocation 与 bytes 的执行期观察，两者不能混为一谈。
+请求在渲染执行前检查预算，超出时抛出 `HarbethError.renderResourceBudgetExceeded`。构建请求时可能需要准备源纹理。`resourceEstimate` 是编译期估算；`result.report.observation` 是 allocator 对 allocation、reuse、heap allocation 与 bytes 的执行期观察，两者不能混为一谈。
 
 ## 8. Pipeline Binary Archive 与派生资源生命周期
 
