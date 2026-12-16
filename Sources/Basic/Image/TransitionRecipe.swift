@@ -62,10 +62,11 @@ public enum TransitionKernelDescriptor {
         }
     }
 
-    func makeFilter(toTexture: MTLTexture, progress: Float) throws -> C7FilterProtocol {
+    func makeFilter(toTexture: MTLTexture?, progress: Float) throws -> C7FilterProtocol {
         switch self {
         case .custom(var filter):
             // Refresh per-frame source texture and progress; preserve user-provided auxiliary textures.
+            guard let toTexture else { throw HarbethError.configurationInvalid("自定义转场需要完整的目标纹理") }
             filter.toTexture = toTexture
             filter.progress = progress
             return filter
@@ -81,21 +82,22 @@ public enum TransitionKernelDescriptor {
         case .lumaWipe(let lumaSource, let softness):
             return LumaWipeTransition(
                 toTexture: toTexture,
-                lumaTexture: try lumaSource.makeTexture(),
+                lumaTexture: toTexture == nil ? nil : try lumaSource.makeTexture(),
                 progress: progress,
                 softness: softness
             )
         case .displacement(let displacementSource, let scale):
             return DisplacementTransition(
                 toTexture: toTexture,
-                displacementTexture: try displacementSource.makeTexture(),
+                displacementTexture: toTexture == nil ? nil : try displacementSource.makeTexture(),
                 progress: progress,
                 scale: scale
             )
         case .pageCurl(let angleDegrees, let radius, let shadowStrength, let shadowRadius, let backsideSource):
             return PageCurlTransition(
                 toTexture: toTexture,
-                backsideTexture: try backsideSource.map { try transitionColorTexture($0) },
+                backsideTexture: toTexture == nil ? nil : try backsideSource.map { try transitionColorTexture($0) },
+                plansBackside: backsideSource != nil,
                 progress: progress,
                 angleDegrees: angleDegrees,
                 radius: radius,
@@ -139,6 +141,42 @@ public struct TransitionRecipe {
 
     public func makeNode() -> ImageNode {
         .transition(self)
+    }
+
+    /// 内置转场的尺寸取决于起始画面。仅在执行时解码目标、亮度、位移或背面素材。
+    /// 自定义转场可能依据目标纹理计算尺寸，保留原有绑定时机。
+    func planningFilter() throws -> C7FilterProtocol {
+        if case .custom = kernel { return try makeFilter() }
+        return try kernel.makeFilter(toTexture: nil, progress: progress)
+    }
+
+    /// 只统计规格已知、需要创建独立纹理的输入。裸纹理归宿主持有。
+    var preparationCost: (bytes: Int, count: Int) {
+        var cost = (bytes: 0, count: 0)
+        func include(_ source: ImageSource, color: Bool) {
+            guard let size = source.resolvedSizeHint else { return }
+            let descriptor = source.descriptor
+            let format = descriptor.texturePixelFormat?.metalPixelFormat
+                ?? descriptor.yCbCrDecodeContract?.destinationPixelFormat
+            guard let format else { return }
+            let copies: Int
+            switch source {
+            case .texture: copies = 0
+            case .pixelBuffer, .sampleBuffer: copies = descriptor.yCbCrDecodeContract == nil ? 0 : 1
+            default: copies = 1
+            }
+            let count = copies + (color && source.alphaType == .nonPremultiplied ? 1 : 0)
+            cost.bytes += size.width * size.height * format.renderBytesPerPixel * count
+            cost.count += count
+        }
+        switch kernel {
+        case .custom: return (0, 0)
+        case .lumaWipe(let source, _), .displacement(let source, _): include(source, color: false)
+        case .pageCurl(_, _, _, _, let backside): if let backside { include(backside, color: true) }
+        case .dissolve, .directionalWipe: break
+        }
+        include(to, color: true)
+        return cost
     }
 
     func makeFilter() throws -> C7FilterProtocol {

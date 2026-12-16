@@ -20,7 +20,23 @@ public struct LocalEffectRecipe {
         }
         set { initialMask?.invalidate(); initialMask = nil; storedMask = newValue }
     }
-    public var maskRecipe: MaskCompositeRecipe?
+    public var maskRecipe: MaskCompositeRecipe? {
+        didSet {
+            initialMask = nil
+            maskSource = maskRecipe.map(AnyMaskRecipe.init)
+        }
+    }
+
+    /// 仅供规划读取。公共 mask 会向调用方暴露可写纹理，读取时必须使首次复用失效。
+    var planningMask: MaskDescriptor { maskRecipe?.baseMask ?? storedMask }
+
+    /// 按可重复执行时需要的蒙版表面估算。直接传入的蒙版由调用方持有。
+    var maskPreparationCost: (bytes: Int, count: Int) {
+        guard maskSource != nil || maskRecipe != nil else { return (0, 0) }
+        let texture = planningMask.texture
+        let count = maskRecipe?.compiledPlan.passCount ?? 1
+        return (texture.width * texture.height * texture.pixelFormat.renderBytesPerPixel * count, count)
+    }
     var maskSource: AnyMaskRecipe?
     public var foregroundBlendType: C7Blend.BlendType?
     public var foregroundBlendOpacity: Float
@@ -117,6 +133,7 @@ public struct LocalEffectRecipe {
     }
 
     private var maskGraphDescriptor: MaskGraphDescriptor {
+        if let maskRecipe { return maskRecipe.graphDescriptor }
         if let maskSource {
             return maskSource.graphDescriptor(
                 component: storedMask.component,
@@ -125,9 +142,6 @@ public struct LocalEffectRecipe {
                 featherPolicy: storedMask.featherPolicy,
                 opacity: storedMask.opacity
             )
-        }
-        if let maskRecipe {
-            return maskRecipe.graphDescriptor
         }
         return storedMask.graphDescriptor
     }

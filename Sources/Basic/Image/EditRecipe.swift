@@ -109,6 +109,11 @@ public struct EditRecipe {
             inputSize: size, mode: mode, derivative: derivative,
             resolvedLocalEffects: declaredLocalEffects, appending: extraFilters
         )
+        let preparation = localEffects.reduce(into: (bytes: 0, count: 0)) { cost, effect in
+            let mask = effect.maskPreparationCost
+            cost.bytes += mask.bytes
+            cost.count += mask.count
+        }
         return RenderExecutionCompiler.compile(
             filters: filters,
             inputSize: size,
@@ -116,7 +121,8 @@ public struct EditRecipe {
             derivative: derivative,
             compilationSource: .editRecipe,
             samplerDescriptor: samplerDescriptor,
-            sourceDescriptor: source.descriptor
+            sourceDescriptor: source.descriptor,
+            preparationCost: preparation
         ).plan
     }
 
@@ -186,7 +192,7 @@ public struct EditRecipe {
         localEffects.map {
             ResolvedLocalEffect(
                 filters: $0.filters,
-                mask: $0.mask,
+                mask: $0.planningMask,
                 foregroundBlendType: $0.foregroundBlendType,
                 foregroundBlendOpacity: $0.foregroundBlendOpacity
             )

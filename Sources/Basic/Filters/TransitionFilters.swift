@@ -25,8 +25,21 @@ public extension TransitionKernel {
 }
 
 // 内置转场共享画布与关联颜色合同，自定义转场继续自行声明。
-protocol BuiltinTransitionKernel: TransitionKernel {}
+protocol BuiltinTransitionKernel: C7FilterProtocol {
+    var toTexture: MTLTexture? { get }
+    var auxiliaryTextures: [MTLTexture] { get }
+}
+
 extension BuiltinTransitionKernel {
+    // 规划与执行使用同一种内核参数。无纹理的描述只参与规划，禁止交给实际编码。
+    var otherInputTextures: C7InputTextures { toTexture.map { [$0] + auxiliaryTextures } ?? [] }
+    var memoryAccessPattern: MemoryAccessPattern { .multiTexture }
+
+    func combinationBegin(for buffer: MTLCommandBuffer, source texture: MTLTexture, dest texture2: MTLTexture) throws -> MTLTexture {
+        guard toTexture != nil else { throw HarbethError.configurationInvalid("转场缺少目标纹理") }
+        return texture
+    }
+
     var kernelPixelContract: KernelPixelContract {
         .init(
             inputAlphaExpectation: .premultiplied, outputAlpha: .premultiplied,
@@ -38,11 +51,11 @@ extension BuiltinTransitionKernel {
 }
 
 struct DissolveTransition: BuiltinTransitionKernel {
-    var toTexture: MTLTexture
+    let toTexture: MTLTexture?
     var progress: Float
     var auxiliaryTextures: [MTLTexture] { [] }
 
-    init(toTexture: MTLTexture, progress: Float) {
+    init(toTexture: MTLTexture?, progress: Float) {
         self.toTexture = toTexture
         self.progress = sanitizedTransitionFloat(progress, fallback: 0, range: 0...1)
     }
@@ -52,13 +65,13 @@ struct DissolveTransition: BuiltinTransitionKernel {
 }
 
 struct DirectionalWipeTransition: BuiltinTransitionKernel {
-    var toTexture: MTLTexture
+    let toTexture: MTLTexture?
     var progress: Float
     var angleDegrees: Float
     var softness: Float
     var auxiliaryTextures: [MTLTexture] { [] }
 
-    init(toTexture: MTLTexture, progress: Float, angleDegrees: Float = 0, softness: Float = 0.02) {
+    init(toTexture: MTLTexture?, progress: Float, angleDegrees: Float = 0, softness: Float = 0.02) {
         self.toTexture = toTexture
         self.progress = sanitizedTransitionFloat(progress, fallback: 0, range: 0...1)
         self.angleDegrees = angleDegrees.isFinite ? angleDegrees : 0
@@ -77,13 +90,13 @@ struct DirectionalWipeTransition: BuiltinTransitionKernel {
 }
 
 struct LumaWipeTransition: BuiltinTransitionKernel {
-    var toTexture: MTLTexture
-    let lumaTexture: MTLTexture
+    let toTexture: MTLTexture?
+    let lumaTexture: MTLTexture?
     var progress: Float
     var softness: Float
-    var auxiliaryTextures: [MTLTexture] { [lumaTexture] }
+    var auxiliaryTextures: [MTLTexture] { lumaTexture.map { [$0] } ?? [] }
 
-    init(toTexture: MTLTexture, lumaTexture: MTLTexture, progress: Float, softness: Float = 0.1) {
+    init(toTexture: MTLTexture?, lumaTexture: MTLTexture?, progress: Float, softness: Float = 0.1) {
         self.toTexture = toTexture
         self.lumaTexture = lumaTexture
         self.progress = sanitizedTransitionFloat(progress, fallback: 0, range: 0...1)
@@ -100,13 +113,13 @@ struct LumaWipeTransition: BuiltinTransitionKernel {
 }
 
 struct DisplacementTransition: BuiltinTransitionKernel {
-    var toTexture: MTLTexture
-    let displacementTexture: MTLTexture
+    let toTexture: MTLTexture?
+    let displacementTexture: MTLTexture?
     var progress: Float
     var scale: Float
-    var auxiliaryTextures: [MTLTexture] { [displacementTexture] }
+    var auxiliaryTextures: [MTLTexture] { displacementTexture.map { [$0] } ?? [] }
 
-    init(toTexture: MTLTexture, displacementTexture: MTLTexture, progress: Float, scale: Float = 0.05) {
+    init(toTexture: MTLTexture?, displacementTexture: MTLTexture?, progress: Float, scale: Float = 0.05) {
         self.toTexture = toTexture
         self.displacementTexture = displacementTexture
         self.progress = sanitizedTransitionFloat(progress, fallback: 0, range: 0...1)
@@ -123,8 +136,9 @@ struct DisplacementTransition: BuiltinTransitionKernel {
 }
 
 struct PageCurlTransition: BuiltinTransitionKernel {
-    var toTexture: MTLTexture
+    let toTexture: MTLTexture?
     let backsideTexture: MTLTexture?
+    private let usesBackside: Bool
     var progress: Float
     var angleDegrees: Float
     var radius: Float
@@ -132,8 +146,9 @@ struct PageCurlTransition: BuiltinTransitionKernel {
     var shadowRadius: Float
     var auxiliaryTextures: [MTLTexture] { backsideTexture.map { [$0] } ?? [] }
 
-    init(toTexture: MTLTexture,
+    init(toTexture: MTLTexture?,
          backsideTexture: MTLTexture? = nil,
+         plansBackside: Bool = false,
          progress: Float,
          angleDegrees: Float = 0,
          radius: Float = 0.22,
@@ -141,6 +156,7 @@ struct PageCurlTransition: BuiltinTransitionKernel {
          shadowRadius: Float = 0.06) {
         self.toTexture = toTexture
         self.backsideTexture = backsideTexture
+        self.usesBackside = backsideTexture != nil || plansBackside
         self.progress = Self.sanitized(progress, fallback: 0, range: 0...1)
         self.angleDegrees = angleDegrees.isFinite ? angleDegrees : 0
         self.radius = Self.sanitized(radius, fallback: 0.22, range: 0.001...0.5)
@@ -149,7 +165,7 @@ struct PageCurlTransition: BuiltinTransitionKernel {
     }
 
     var modifier: ModifierEnum {
-        .compute(kernel: backsideTexture == nil ? "InnerPageCurlTransition" : "InnerPageCurlBacksideTransition")
+        .compute(kernel: usesBackside ? "InnerPageCurlBacksideTransition" : "InnerPageCurlTransition")
     }
 
     var factors: [Float] {

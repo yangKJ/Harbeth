@@ -28,7 +28,7 @@ final class RecipeFloatDescriptionCache: @unchecked Sendable {
 struct FilterRecipeDescriptor: Sendable, Hashable, Codable {
     let stableTypeID: String
     let modifier: String
-    let parameterValues: [String]
+    fileprivate(set) var parameterValues: [String]
     let resourceIdentity: String?
     let otherInputTextureCount: Int
     let pipelineFilterFingerprints: [String]
@@ -183,6 +183,12 @@ struct RenderRecipe: Sendable, Hashable, Codable {
 
 extension C7FilterProtocol {
     var recipeDescriptor: FilterRecipeDescriptor {
+        guard var template = PointwiseFusionPlanner.recipeTemplate(for: self) else { return uncachedRecipeDescriptor }
+        template.parameterValues = factors.map { "floatBits:\($0.bitPattern)" }
+        return template
+    }
+
+    var uncachedRecipeDescriptor: FilterRecipeDescriptor {
         if let pipelineFilter = self as? C7FilterPipelineProtocol {
             let pipelineDescriptors = pipelineFilter.pipelineFilters.map(\.recipeDescriptor)
             let finalDescriptor = pipelineFilter.makeFinalFilter(otherInputTextures: nil)?.recipeDescriptor

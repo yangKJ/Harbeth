@@ -46,6 +46,7 @@ struct RenderExecutionStep: @unchecked Sendable {
     let outputSize: C7Size
     let lifecycleAction: RenderTextureLifecycleAction
     let breaksFusion: Bool
+    let reusesEarlierTarget: Bool
 }
 
 /// 计划内冻结的拓扑信息不持有本次滤镜参数；每次执行仍绑定当前滤镜实例。
@@ -56,6 +57,7 @@ struct RenderExecutionSlot: Sendable {
     let outputSize: C7Size
     let lifecycleAction: RenderTextureLifecycleAction
     let breaksFusion: Bool
+    let reusesEarlierTarget: Bool
 }
 
 /// 单条复用 IO 的有界缓存；不跨消费者保存可变滤镜实例。
@@ -241,7 +243,8 @@ enum RenderExecutionCompiler {
                 filter: filter,
                 outputSize: slot.outputSize,
                 lifecycleAction: slot.lifecycleAction,
-                breaksFusion: slot.breaksFusion
+                breaksFusion: slot.breaksFusion,
+                reusesEarlierTarget: slot.reusesEarlierTarget
             )
         }
     }
@@ -295,7 +298,8 @@ enum RenderExecutionCompiler {
                 filterIndex: bindingIndex,
                 outputSize: outputSize,
                 lifecycleAction: lifecycleAction,
-                breaksFusion: node.breaksFusion
+                breaksFusion: node.breaksFusion,
+                reusesEarlierTarget: diagnosticsByNode[nodeIndex - 2]?.sharesLaterTarget == true
             )
         }
     }

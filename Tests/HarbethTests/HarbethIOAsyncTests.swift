@@ -220,6 +220,56 @@ final class HarbethIOAsyncTests: XCTestCase {
         XCTAssertNil(state.error)
     }
 
+    func testLatestOnlyDoesNotPlanSupersededQueuedFilter() async throws {
+        let input = try makeTexture(width: 2, height: 2, pixel: [80, 100, 120, 255])
+        let queue = HarbethContext.shared.renderOperationQueue
+        let firstFilter = CountingExecutionFilter(brightness: 0.1)
+        let secondFilter = CountingExecutionFilter(brightness: 0.2)
+        let firstResults = HarbethIOCallbackState()
+        let secondCompletion = expectation(description: "只执行最新纹理请求")
+        var firstIO = HarbethIO(element: input, filter: firstFilter)
+        firstIO.submissionPolicy = .latestOnly(scopeIdentifier: "HarbethIOAsyncTests.latestOnly")
+        var secondIO = HarbethIO(element: input, filter: secondFilter)
+        secondIO.submissionPolicy = firstIO.submissionPolicy
+        queue.isSuspended = true
+        defer { queue.isSuspended = false }
+        let first = firstIO.transmitOutput { result in firstResults.record(result) }
+        let second = secondIO.transmitOutput { result in
+            defer { secondCompletion.fulfill() }
+            guard case .success(let texture) = result else { return XCTFail("最新请求应当成功") }
+            XCTAssertEqual(try? NeighborhoodTestImage.read(texture).first, Float(131) / 255)
+        }
+        XCTAssertEqual(first.snapshot.discardReason, .superseded)
+        XCTAssertEqual(firstResults.completionCount, 1)
+        guard case .renderableTaskCancelled? = firstResults.error else { return XCTFail("旧请求应取消") }
+        XCTAssertEqual(firstFilter.resizeCount, 0)
+        XCTAssertEqual(secondFilter.resizeCount, 0)
+        queue.isSuspended = false
+        await fulfillment(of: [secondCompletion], timeout: 3)
+        XCTAssertEqual(second.snapshot.state, .completed)
+        XCTAssertEqual(firstFilter.resizeCount, 0)
+        XCTAssertGreaterThan(secondFilter.resizeCount, 0)
+        XCTAssertEqual(firstResults.completionCount, 1)
+    }
+
+    func testQueuedManagedTextureCancellationDoesNotPlan() throws {
+        let input = try makeTexture(width: 2, height: 2, pixel: [80, 100, 120, 255])
+        let queue = HarbethContext.shared.renderOperationQueue
+        let filter = CountingExecutionFilter(brightness: 0.2)
+        let results = HarbethIOCallbackState()
+        queue.isSuspended = true
+        defer { queue.isSuspended = false }
+        let handle = HarbethIO(element: input, filter: filter).transmitFrame(outputColorSpace: .sRGB) {
+            results.record($0)
+        }
+        handle.cancel()
+        handle.cancel()
+        XCTAssertEqual(results.completionCount, 1)
+        XCTAssertEqual(handle.snapshot.state, .cancelled)
+        XCTAssertEqual(handle.snapshot.discardReason, .callerCancelled)
+        XCTAssertEqual(filter.resizeCount, 0)
+    }
+
     func testImageNodeMakeFrameAsyncMatchesCallbackResult() async throws {
         let texture = try makeTexture(width: 4, height: 4, pixel: [110, 90, 70, 255])
         let node = ImageNode.texture(texture).applying(C7Brightness(brightness: 0.1))
@@ -766,6 +816,22 @@ private final class HarbethIOCallbackState: @unchecked Sendable {
             storedDidComplete = true
             if case .failure(let error) = result { storedError = error }
         }
+    }
+}
+
+private final class CountingExecutionFilter: C7FilterProtocol {
+    private let lock = NSLock()
+    private var count = 0
+    var resizeCount: Int { lock.withLock { count } }
+    let brightness: Float
+    var modifier: ModifierEnum { .compute(kernel: "C7Brightness") }
+    var factors: [Float] { [brightness] }
+
+    init(brightness: Float) { self.brightness = brightness }
+
+    func resize(input size: C7Size) -> C7Size {
+        lock.withLock { count += 1 }
+        return size
     }
 }
 

@@ -91,13 +91,28 @@ struct C7FusedPointOperations: C7FilterProtocol, FusedKernelProtocol {
 enum PointwiseFusionPlanner {
     static let maximumOperationCount = 16
 
+    // 只有数值可变的内置点运算共用类型模板。这里不保存滤镜实例、纹理或用户参数。
+    private static let primitives: [ObjectIdentifier: (kind: C7FusedPointOperations.Operation.Kind, recipe: FilterRecipeDescriptor)] = {
+        let entries: [(C7FilterProtocol, C7FusedPointOperations.Operation.Kind)] = [
+            (C7Brightness(), .brightness), (C7Contrast(), .contrast), (C7Saturation(), .saturation),
+            (C7Exposure(), .exposure), (C7Gamma(), .gamma), (C7Opacity(), .opacity), (C7WhiteBalance(), .whiteBalance)
+        ]
+        return Dictionary(uniqueKeysWithValues: entries.map { filter, kind in
+            (ObjectIdentifier(type(of: filter)), (kind, filter.uncachedRecipeDescriptor))
+        })
+    }()
+
+    static func recipeTemplate(for filter: C7FilterProtocol) -> FilterRecipeDescriptor? {
+        primitives[ObjectIdentifier(type(of: filter))]?.recipe
+    }
+
     /// 仅内置点运算可以忽略数值。固定邻域保留完整参数，未知算子按原有配方处理。
     static func layoutKey(_ filters: [C7FilterProtocol]) -> String? {
         guard !filters.isEmpty else { return nil }
         var key = "point-layout:"
         var hasPoint = false
         for filter in filters {
-            if let kind = operation(for: filter)?.kind {
+            if let kind = primitives[ObjectIdentifier(type(of: filter))]?.kind {
                 key += String(Int(kind.rawValue))
                 hasPoint = true
             } else if let blur = filter as? C7GaussianBlur {
@@ -110,7 +125,7 @@ enum PointwiseFusionPlanner {
     }
 
     static func isBuiltInPointOperation(_ filter: C7FilterProtocol) -> Bool {
-        operation(for: filter) != nil
+        primitives[ObjectIdentifier(type(of: filter))] != nil
     }
 
     static func makeExecutionFilters(_ filters: [C7FilterProtocol]) -> [C7FilterProtocol] {
@@ -147,26 +162,12 @@ enum PointwiseFusionPlanner {
     }
 
     private static func operation(for filter: C7FilterProtocol) -> C7FusedPointOperations.Operation? {
-        guard filter.otherInputTextures.isEmpty,
-              filter.samplingFootprint == .point else { return nil }
-        switch filter {
-        case let filter as C7Brightness:
-            return .init(kind: .brightness, value: filter.factors[0])
-        case let filter as C7Contrast:
-            return .init(kind: .contrast, value: filter.factors[0])
-        case let filter as C7Saturation:
-            return .init(kind: .saturation, value: filter.factors[0])
-        case let filter as C7Exposure:
-            return .init(kind: .exposure, value: filter.factors[0])
-        case let filter as C7Gamma:
-            return .init(kind: .gamma, value: filter.factors[0])
-        case let filter as C7Opacity:
-            return .init(kind: .opacity, value: filter.factors[0])
-        case let filter as C7WhiteBalance:
-            let parameters = filter.pointwiseParameters
-            return .init(kind: .whiteBalance, value: parameters.x, secondaryValue: parameters.y)
-        default:
-            return nil
+        guard let kind = primitives[ObjectIdentifier(type(of: filter))]?.kind,
+              filter.otherInputTextures.isEmpty, filter.samplingFootprint == .point else { return nil }
+        if let balance = filter as? C7WhiteBalance {
+            let parameters = balance.pointwiseParameters
+            return .init(kind: kind, value: parameters.x, secondaryValue: parameters.y)
         }
+        return .init(kind: kind, value: filter.factors[0])
     }
 }

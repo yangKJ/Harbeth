@@ -509,15 +509,13 @@ extension HarbethIO where Dest == MTLTexture {
             complete(.success(ManagedTextureResult(texture: element, lease: nil)))
             return completedSubmissionHandle()
         }
-        let program = makeRenderProgram(input: element)
-        let operationState = HarbethUncheckedTransfer(value: (io: self, program: program))
         return HarbethContext.shared.submitRenderOperation(
             sourceIdentifier: identifier,
             policy: submissionPolicy,
             execute: { submission in
-                let io = operationState.value.io
-                let program = operationState.value.program
-                io.transmitManagedTexture(program: program, submission: submission) { result in
+                guard submission.isActive else { return }
+                let program = self.makeRenderProgram(input: self.element)
+                self.transmitManagedTexture(program: program, submission: submission) { result in
                     switch result {
                     case .success(let output):
                         if submission.deliver({ complete(.success(output)) }) == false {
@@ -667,20 +665,18 @@ extension HarbethIO where Dest == MTLTexture {
     private func singleBufferManaged(
         input: MTLTexture, program: RenderExecutionProgram, commandBuffer: MTLCommandBuffer, target: MTLTexture? = nil
     ) throws -> (ManagedTextureResult, [TextureLease]) {
-        var currentTexture = input
         if target == nil { prepareTextureLifecycle(for: program, inputPixelFormat: input.pixelFormat) }
         var producedLeases: [TextureLease] = []
+        let currentTexture: MTLTexture
         do {
-            for (index, step) in program.steps.enumerated() {
-                if let target, index == program.steps.count - 1, currentTexture !== target {
-                    currentTexture = try encodeFilter(input: currentTexture, filter: step.filter, destination: target, for: commandBuffer)
-                    continue
-                }
-                let stage = try textureIOManaged(input: currentTexture, filter: step.filter, for: commandBuffer)
-                if let lease = stage.lease {
-                    producedLeases.append(lease)
-                }
-                currentTexture = stage.texture
+            currentTexture = try encodeTargetSequence(
+                input: input, program: program, commandBuffer: commandBuffer, target: target
+            ) { source, filter in
+                guard let lease = try createDestTextureLease(with: source, filter: filter) else { return source }
+                // 注册必须早于编码，失败后宿主仍可提交已写入的前缀。
+                lease.retainUntilCompleted(by: commandBuffer)
+                producedLeases.append(lease)
+                return lease.texture
             }
         } catch {
             producedLeases.forEach { $0.release() }

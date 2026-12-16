@@ -29,6 +29,22 @@ final class PointwiseFusionTests: XCTestCase {
         return texture
     }
 
+    func testPointRecipeTemplatesPreserveExactCurrentValuesAndContracts() {
+        let filters: [C7FilterProtocol] = [
+            C7Brightness(brightness: 0.125), C7Contrast(contrast: 1.05), C7Saturation(saturation: 1.08),
+            C7Exposure(exposure: -0.5), C7Gamma(gamma: 0.8), C7Opacity(opacity: 0.75),
+            C7WhiteBalance(temperature: 6100, tint: -15)
+        ]
+        for filter in filters {
+            XCTAssertNotNil(PointwiseFusionPlanner.recipeTemplate(for: filter))
+            XCTAssertEqual(filter.recipeDescriptor, filter.uncachedRecipeDescriptor)
+            XCTAssertEqual(filter.recipeDescriptor.fingerprint, filter.uncachedRecipeDescriptor.fingerprint)
+        }
+        XCTAssertNil(PointwiseFusionPlanner.recipeTemplate(for: C7GaussianBlur(radius: 2)))
+        XCTAssertNotEqual(C7Brightness(brightness: 0.125).recipeDescriptor.fingerprint,
+                          C7Brightness(brightness: Float(0.125).nextUp).recipeDescriptor.fingerprint)
+    }
+
     func testPlannerFusesOnlyConsecutiveSupportedPointOperations() {
         let filters: [C7FilterProtocol] = [
             C7Brightness(brightness: 0.1),

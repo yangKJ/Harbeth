@@ -162,6 +162,72 @@ final class ExternalEncodingFailureTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(observation.peakLiveTextureBytes), frame.texture.allocatedSize * 2)
     }
 
+    func testExternalEncodingTracksMultipleSegmentsAndMatchesStepwiseReference() throws {
+        let source = try NeighborhoodTestImage(width: 17, height: 13, format: .rgba16Float).texture
+        let filters: [C7FilterProtocol] = [
+            RenderGrayscale(), RenderSepia(), RenderGrayscale(), RenderSepia(),
+            C7Resize(width: 9, height: 7),
+            RenderSepia(), RenderGrayscale(), RenderSepia(), RenderGrayscale()
+        ]
+        let node = ImageNode.texture(source).applying(filters: filters)
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let ledger = RenderResourceLedger()
+        let command = try XCTUnwrap(device.makeCommandQueue()?.makeCommandBuffer())
+        let frame = try RenderResourceObservationScope.withLedger(ledger) {
+            try node.encodeFrame(into: command, inputColorSpace: .sRGB, workingColorSpace: .sRGB,
+                                 pixelFormat: .rgba16Float, profile: .stablePreview, alphaType: .premultiplied)
+        }
+        complete(command)
+        XCTAssertEqual(frame.texture.width, 9)
+        XCTAssertEqual(frame.texture.height, 7)
+        let observation = ledger.snapshot()
+        XCTAssertEqual(observation.textureRequestCount, 5)
+
+        var reference = source
+        for filter in filters {
+            reference = try HarbethIO(element: reference, filters: [filter]).output()
+        }
+        let actualPixels = try NeighborhoodTestImage.read(frame.texture)
+        let expectedPixels = try NeighborhoodTestImage.read(reference)
+        XCTAssertEqual(actualPixels.count, expectedPixels.count)
+        for (actual, expected) in zip(actualPixels, expectedPixels) {
+            XCTAssertEqual(actual, expected, accuracy: 0.002)
+        }
+        frame.lease?.release()
+    }
+
+    func testFailureAfterMultipleSegmentsSubmitsAndDoesNotPoisonReusedTexture() throws {
+        let context = HarbethContext.shared
+        context.texturePool.purgeAllTexturesSync()
+        let source = try NeighborhoodTestImage(width: 17, height: 13, format: .rgba16Float,
+                                                constant: 0.25).texture
+        let queue = try XCTUnwrap(source.device.makeCommandQueue())
+        let command = try XCTUnwrap(queue.makeCommandBuffer())
+        let node = ImageNode.texture(source).applying(filters: [
+            RenderGrayscale(), RenderSepia(), RenderGrayscale(), RenderSepia(),
+            C7Resize(width: 9, height: 7),
+            RenderGrayscale(), RenderSepia(), RenderGrayscale(), RenderSepia(), EncodingFailure(afterEncoding: true)
+        ])
+        XCTAssertThrowsError(try node.encodeFrame(into: command, inputColorSpace: .sRGB, workingColorSpace: .sRGB,
+                                                  pixelFormat: .rgba16Float, profile: .stablePreview,
+                                                  alphaType: .premultiplied))
+        XCTAssertEqual(command.status, .notEnqueued)
+        XCTAssertEqual(context.texturePoolStatistics.currentTextureCount, 0)
+
+        let lease = try TextureLoader.makeTextureLease(width: 9, height: 7, options: [
+            .texturePixelFormat: MTLPixelFormat.rgba16Float,
+            .textureUsage: MTLTextureUsage([.shaderRead, .shaderWrite, .renderTarget])
+        ])
+        let replacement = try NeighborhoodTestImage(width: 9, height: 7, format: .rgba16Float, constant: 0.75).texture
+        let followUp = try XCTUnwrap(queue.makeCommandBuffer())
+        _ = try PipelineIdentityFilter().encode(commandBuffer: followUp, textures: [lease.texture, replacement])
+        complete(followUp)
+        complete(command)
+        XCTAssertEqual(try NeighborhoodTestImage.read(lease.texture), try NeighborhoodTestImage.read(replacement))
+        lease.release()
+        context.texturePool.purgeAllTexturesSync()
+    }
+
     func testExternalLayerOrderMatchesIndependentPremultipliedSourceOver() throws {
         let black = try pixel([0, 0, 0, 1])
         let red = try pixel([0.5, 0, 0, 0.5])

@@ -277,15 +277,16 @@ extension HarbethIO {
             complete(.success(texture))
             return completedSubmissionHandle()
         }
-        let program = makeRenderProgram(input: texture)
-        let operationState = HarbethUncheckedTransfer(value: (io: self, texture: texture, program: program))
+        let operationState = HarbethUncheckedTransfer(value: (io: self, texture: texture))
         return HarbethContext.shared.submitRenderOperation(
             sourceIdentifier: identifier,
             policy: submissionPolicy,
             execute: { submission in
                 let io = operationState.value.io
                 let inputTexture = operationState.value.texture
-                let program = operationState.value.program
+                // 仅在队列实际接纳后规划，排队期间被替换的请求不会读取滤镜或填充计划缓存。
+                guard submission.isActive else { return }
+                let program = io.makeRenderProgram(input: inputTexture)
                 do {
                     guard let commandBuffer = submission.makeCommandBuffer() else {
                         if submission.isActive {
@@ -295,7 +296,7 @@ extension HarbethIO {
                     }
                     let rendering: RawTextureRendering
                     do {
-                        if io.shouldUseDoubleBuffer(input: inputTexture, program: program, minimumFilterCount: 4) {
+                        if io.shouldUseDoubleBuffer(input: inputTexture, program: program, minimumFilterCount: 2) {
                             rendering = try io.doubleBuffering(input: inputTexture, program: program, commandBuffer: commandBuffer)
                         } else {
                             rendering = try io.singleBuffer(input: inputTexture, program: program, commandBuffer: commandBuffer)
@@ -499,13 +500,19 @@ extension HarbethIO {
     func makeRenderProgram(input texture: MTLTexture, derivative: ImageDerivativeSpec? = nil, sourceDescriptor: ImageSourceDescriptor? = nil) -> RenderExecutionProgram {
         let inputSize = C7Size(texture: texture)
         let effectiveDerivative = derivative ?? renderProfile.defaultDerivativeSpec
-        var size = inputSize
-        let sourceSizes = filters.map { filter -> String in
-            size = filter.resize(input: size)
-            return "\(size.width)x\(size.height)"
-        }.joined(separator: ",")
-        let sourceFilterFingerprint = filters.chainRecipe.fingerprint
         let layoutKey = PointwiseFusionPlanner.layoutKey(filters)
+        let sourceSizes: String
+        if layoutKey != nil {
+            // 白名单内的点运算和固定高斯核均不改变尺寸，输入规格已包含在计划键中。
+            sourceSizes = "preserved"
+        } else {
+            var size = inputSize
+            sourceSizes = filters.map { filter in
+                size = filter.resize(input: size)
+                return "\(size.width)x\(size.height)"
+            }.joined(separator: ",")
+        }
+        let sourceFilterFingerprint = filters.chainRecipe.fingerprint
         let planFilterFingerprint = layoutKey ?? (filters.contains { $0 is C7Blend } ? filters.planningFingerprint : sourceFilterFingerprint)
         // 平面解码保持单次请求隔离。全局计划与单条 IO 的已绑定执行程序使用各自的键。
         let planKey: String? = filters.contains { $0 is PreparedYCbCrDecode } ? nil : [
@@ -562,10 +569,15 @@ extension HarbethIO {
         guard HarbethContext.shared.textureAllocator.strategy != .heapBacked else { return }
         let reservations = program.diagnostics.optimizationPlan.prewarmReservations
         guard !reservations.isEmpty else { return }
-        var stages = Set(reservations.flatMap { $0.stageIndices.prefix($0.count) })
+        var stages: [Int: MTLPixelFormat] = [:]
+        for reservation in reservations {
+            let format = reservation.pixelFormat.metalPixelFormat ?? inputPixelFormat
+            for stage in reservation.stageIndices.prefix(reservation.count) { stages[stage] = format }
+        }
         var descriptors: [MTLTextureDescriptor] = []
-        for step in program.steps.reversed() where stages.remove(step.stageIndex) != nil {
-            let options = destinationOptions(for: step.filter, sourcePixelFormat: inputPixelFormat)
+        for step in program.steps.reversed() {
+            guard let format = stages.removeValue(forKey: step.stageIndex) else { continue }
+            let options = destinationOptions(for: step.filter, sourcePixelFormat: format)
             descriptors.append(TextureLoader.makeTextureConfiguration(
                 width: step.outputSize.width, height: step.outputSize.height, options: options
             ).descriptor)
@@ -620,7 +632,7 @@ extension HarbethIO {
         return texture
     }
 
-    private func createDestTextureLease(with sourceTexture: MTLTexture, filter: C7FilterProtocol) throws -> TextureLease? {
+    func createDestTextureLease(with sourceTexture: MTLTexture, filter: C7FilterProtocol) throws -> TextureLease? {
         try (filter as? GeometryParameterValidating)?.validateGeometryParameters(inputSize: C7Size(texture: sourceTexture))
         guard shouldCreateDestinationTexture(for: filter, sourceTexture: sourceTexture) else {
             return nil
@@ -741,28 +753,57 @@ extension HarbethIO {
         return try filter.combinationAfter(for: buffer, input: outputTexture, source: texture)
     }
 
+    /// 在同一命令缓冲区内，只有计划明确标记且实际规格兼容的目标才能被后续步骤覆盖。
+    /// 目标仍由外层持有到 GPU 完成。滤镜若返回其他纹理，就不把它当作可覆盖的工作区。
+    func encodeTargetSequence(
+        input: MTLTexture,
+        program: RenderExecutionProgram,
+        commandBuffer: MTLCommandBuffer,
+        target: MTLTexture? = nil,
+        allocate: (MTLTexture, C7FilterProtocol) throws -> MTLTexture
+    ) throws -> MTLTexture {
+        var current = input
+        var older: MTLTexture?
+        var previous: MTLTexture?
+        for (index, step) in program.steps.enumerated() {
+            let destination: MTLTexture
+            if let target, index == program.steps.count - 1, current !== target {
+                destination = target
+            } else if step.reusesEarlierTarget, let older, older !== current, older !== input,
+                      step.outputSize == C7Size(texture: current),
+                      older.width == current.width, older.height == current.height,
+                      older.pixelFormat == resolvedBufferPixelFormat(sourcePixelFormat: current.pixelFormat),
+                      older.usage.isSuperset(of: outputTextureUsage(for: step.filter)) {
+                destination = older
+            } else {
+                destination = try allocate(current, step.filter)
+            }
+            let output = try encodeFilter(input: current, filter: step.filter, destination: destination, for: commandBuffer)
+            older = previous
+            previous = output === destination && destination !== current ? destination : nil
+            current = output
+        }
+        return current
+    }
+
     func singleBuffer(input: MTLTexture, program: RenderExecutionProgram, commandBuffer: MTLCommandBuffer) throws -> RawTextureRendering {
         prepareTextureLifecycle(for: program, inputPixelFormat: input.pixelFormat)
-        var currentTexture = input
         var allocatedTextures: [MTLTexture] = []
         do {
-            for step in program.steps {
-                let stage = try textureIO(input: currentTexture, filter: step.filter, for: commandBuffer)
-                if let allocatedDestination = stage.allocatedDestination {
-                    allocatedTextures.append(allocatedDestination)
-                }
-                currentTexture = stage.texture
+            let result = try encodeTargetSequence(input: input, program: program, commandBuffer: commandBuffer) { source, filter in
+                let texture = try createDestTexture(with: source, filter: filter)
+                if texture !== source { allocatedTextures.append(texture) }
+                return texture
             }
+            return RawTextureRendering(
+                output: result,
+                successRecycling: allocatedTextures.filter { $0 !== result },
+                failureRecycling: allocatedTextures
+            )
         } catch {
             recycleRawTextures(allocatedTextures)
             throw error
         }
-        let finalTexture = currentTexture
-        return RawTextureRendering(
-            output: finalTexture,
-            successRecycling: allocatedTextures.filter { $0 !== finalTexture },
-            failureRecycling: allocatedTextures
-        )
     }
 
     func shouldUseDoubleBuffer(input: MTLTexture, program: RenderExecutionProgram, minimumFilterCount: Int) -> Bool {

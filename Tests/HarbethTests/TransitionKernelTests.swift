@@ -6,6 +6,68 @@ import CoreMedia
 
 final class TransitionKernelTests: XCTestCase {
 
+    func testTransitionPlanningDoesNotDecodeBuiltinTargetOrAuxiliarySources() throws {
+        let from = try makeTexture(width: 3, height: 2, pixel: [255, 0, 0, 255])
+        let broken = ImageSource.data(Data())
+        let cases: [(ImageSource, TransitionKernelDescriptor)] = [
+            (broken, .dissolve),
+            (broken, .directionalWipe(angleDegrees: 20)),
+            (.texture(from), .lumaWipe(lumaSource: broken)),
+            (.texture(from), .displacement(displacementSource: broken)),
+            (.texture(from), .pageCurl(backsideSource: broken))
+        ]
+        for (target, kernel) in cases {
+            let recipe = TransitionRecipe(from: .texture(from), to: target, kernel: kernel, progress: 0.5)
+            let node = ImageNode.transition(recipe)
+            XCTAssertNoThrow(try node.makeDiagnostics(profile: recipe.profile, derivative: recipe.derivative))
+            let request = try node.makeRenderRequest(profile: recipe.profile, derivative: recipe.derivative)
+                .withResourceBudget(.init(maximumTotalBytes: 0))
+            XCTAssertThrowsError(try request.renderTexture()) { error in
+                guard case .renderResourceBudgetExceeded = error as? HarbethError else {
+                    return XCTFail("规划预算应在执行坏数据前拒绝，实际错误：\(error)")
+                }
+            }
+            XCTAssertThrowsError(try node.makeTexture(profile: recipe.profile, derivative: recipe.derivative))
+        }
+    }
+
+    func testDeferredFrameTargetIsChargedForIndependentSnapshot() throws {
+        let source = try makeTexture(width: 6, height: 4, pixel: [255, 0, 0, 255])
+        let target = try makeTexture(width: 6, height: 4, pixel: [0, 255, 0, 255])
+        let frame = RenderedFrame(texture: target, profile: .stablePreview, generation: 7, identifier: "transition")
+        let node = ImageNode.transition(from: .texture(source), to: .renderedFrame(frame), kernel: .dissolve, progress: 1)
+        let ledger = RenderResourceLedger()
+        let request = try RenderResourceObservationScope.withLedger(ledger) { try node.makeRenderRequest() }
+        XCTAssertEqual(ledger.snapshot().textureRequestCount, 0)
+        XCTAssertEqual(request.resourceEstimate.transientBytes, 6 * 4 * 4)
+        XCTAssertFalse(request.withResourceBudget(.init(maximumTransientBytes: 0)).resourceAdmission.isAccepted)
+        let result = try request.renderTextureWithResourceReport()
+        XCTAssertEqual(try NeighborhoodTestImage.read(result.output), try NeighborhoodTestImage.read(target))
+        XCTAssertGreaterThanOrEqual(result.report.observation.textureRequestCount, 2)
+    }
+
+    func testTransitionCacheIdentityTracksTargetAndProgress() throws {
+        let from = try makeTexture(width: 3, height: 2, pixel: [255, 0, 0, 255])
+        let firstTo = try makeTexture(width: 3, height: 2, pixel: [0, 0, 255, 255])
+        let secondTo = try makeTexture(width: 3, height: 2, pixel: [0, 255, 0, 255])
+        let first = TransitionRecipe(from: .texture(from), to: .texture(firstTo), kernel: .dissolve, progress: 0.25)
+        var changedProgress = first
+        changedProgress.progress = 0.75
+        var changedTarget = first
+        changedTarget.to = .texture(secondTo)
+
+        let firstFrame = try ImageNode.transition(first).makeFrame(profile: .stablePreview, derivative: first.derivative)
+        let progressFrame = try ImageNode.transition(changedProgress).makeFrame(profile: .stablePreview, derivative: first.derivative)
+        let targetFrame = try ImageNode.transition(changedTarget).makeFrame(profile: .stablePreview, derivative: first.derivative)
+        XCTAssertNotEqual(firstFrame.cacheIdentity, progressFrame.cacheIdentity)
+        XCTAssertNotEqual(firstFrame.cacheIdentity, targetFrame.cacheIdentity)
+        XCTAssertEqual(firstFrame.textureSize, CGSize(width: 3, height: 2))
+        XCTAssertEqual(progressFrame.textureSize, CGSize(width: 3, height: 2))
+        XCTAssertEqual(targetFrame.textureSize, CGSize(width: 3, height: 2))
+        XCTAssertNotEqual(try NeighborhoodTestImage.read(firstFrame.texture), try NeighborhoodTestImage.read(progressFrame.texture))
+        XCTAssertNotEqual(try NeighborhoodTestImage.read(firstFrame.texture), try NeighborhoodTestImage.read(targetFrame.texture))
+    }
+
     func testDissolveTransitionRespectsEndpoints() throws {
         let from = try makeTexture(pixel: [255, 0, 0, 255])
         let to = try makeTexture(pixel: [0, 0, 255, 255])

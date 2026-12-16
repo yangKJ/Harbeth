@@ -120,6 +120,63 @@ final class MaskSemanticIdentityTests: XCTestCase {
         }
     }
 
+    func testMutableLocalEffectMaskRecipeChangesIdentityAndNilRestoresStoredMask() throws {
+        let source = try image([0.2, 0.2, 0.2, 1])
+        let black = try image([0, 0, 0, 1]), white = try image([1, 1, 1, 1])
+        var effect = LocalEffectRecipe(filters: [C7Brightness(brightness: 0.5)],
+                                       maskRecipe: MaskCompositeRecipe(baseMask: MaskDescriptor(texture: black, component: .red)))
+        let a = ImageNode.texture(source).applying(localEffect: effect)
+        effect.maskRecipe = MaskCompositeRecipe(baseMask: MaskDescriptor(texture: white, component: .red))
+        let b = ImageNode.texture(source).applying(localEffect: effect)
+        XCTAssertNotEqual(a.resolutionFingerprint(), b.resolutionFingerprint())
+        try assertCache(a, b)
+        XCTAssertNotEqual(try NeighborhoodTestImage.read(a.withCachePolicy(.persistent).makeTexture()),
+                          try NeighborhoodTestImage.read(b.withCachePolicy(.transient).makeTexture()))
+        effect.maskRecipe = nil
+        XCTAssertTrue(effect.mask.texture === black)
+        let restored = ImageNode.texture(source).applying(localEffect: effect)
+        XCTAssertNotEqual(restored.resolutionFingerprint(), b.resolutionFingerprint())
+        XCTAssertEqual(try NeighborhoodTestImage.read(restored.makeTexture()), try NeighborhoodTestImage.read(source))
+    }
+
+    func testImmutableGradientInitialMaskSurvivesPlanningAndRequestCreation() throws {
+        let source = try image([0.2, 0.2, 0.2, 1])
+        let gradient = MaskGradientRecipe(size: .init(width: 1, height: 1),
+                                          kind: .linear(startPoint: .zero, endPoint: .init(x: 1, y: 0)))
+        let effect = try LocalEffectRecipe(filters: [C7Brightness(brightness: 0.1)], mask: gradient)
+        let node = ImageNode.texture(source).applying(localEffect: effect)
+        _ = try node.makeDiagnostics()
+        _ = try node.makeRenderRequest()
+        let first = try effect.resolvedMaskDescriptor()
+        XCTAssertTrue(first.texture === effect.mask.texture)
+    }
+
+    func testFirstImmutableMaskRenderAvoidsRematerializingGradient() throws {
+        let source = try NeighborhoodTestImage(width: 16, height: 12, format: .rgba16Float).texture
+        let gradient = MaskGradientRecipe(size: .init(width: 16, height: 12),
+                                          kind: .linear(startPoint: .zero, endPoint: .init(x: 1, y: 0)))
+        let effect = try LocalEffectRecipe(filters: [C7Brightness(brightness: 0.2)], mask: gradient)
+        let request = try ImageNode.texture(source).applying(localEffect: effect).makeRenderRequest()
+        let first = try request.renderTextureWithResourceReport()
+        let next = try request.renderTextureWithResourceReport()
+        XCTAssertEqual(try NeighborhoodTestImage.read(first.output), try NeighborhoodTestImage.read(next.output))
+        XCTAssertLessThan(first.report.observation.textureRequestCount, next.report.observation.textureRequestCount)
+    }
+
+    func testCompositeMaskPreparationIsCountedBeforeAdmission() throws {
+        let source = try NeighborhoodTestImage(width: 8, height: 8, format: .rgba16Float).texture
+        let mask = MaskDescriptor(texture: source, component: .red)
+        let effect = LocalEffectRecipe(filters: [C7Brightness(brightness: 0.15)], maskRecipe: .init(baseMask: mask))
+        let raw = LocalEffectRecipe(filters: effect.filters, mask: mask)
+        let direct = try ImageNode.texture(source).applying(localEffect: raw).makeRenderRequest()
+        let request = try ImageNode.texture(source).applying(localEffect: effect).makeRenderRequest()
+        XCTAssertEqual(request.resourceEstimate.textureCount, direct.resourceEstimate.textureCount + 1)
+        XCTAssertEqual(request.resourceEstimate.transientBytes, direct.resourceEstimate.transientBytes + 8 * 8 * 8)
+        let budget = RenderResourceBudget(maximumTransientBytes: direct.resourceEstimate.transientBytes)
+        XCTAssertThrowsError(try request.withResourceBudget(budget).renderTexture())
+        XCTAssertNoThrow(try direct.withResourceBudget(budget).renderTexture())
+    }
+
     func testLayerPlanningDoesNotRenderMaskBeforeBudgetAdmission() throws {
         let base = try image([0, 0, 0, 1])
         let foreground = try image([0.3, 0.1, 0.2, 1])

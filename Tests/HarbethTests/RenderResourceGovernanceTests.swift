@@ -157,4 +157,93 @@ final class RenderResourceGovernanceTests: XCTestCase {
         XCTAssertGreaterThan(heavier.resourceEstimate.transientBytes, request.resourceEstimate.transientBytes)
     }
 
+    func testStablePreviewRotatesOnlyWithinEachSizeInterval() throws {
+        let input = try NeighborhoodTestImage(width: 32, height: 24, format: .rgba16Float).texture
+        let filters: [C7FilterProtocol] = [
+            RenderGrayscale(), RenderSepia(), RenderGrayscale(), RenderSepia(),
+            C7Resize(width: 16, height: 12),
+            RenderGrayscale(), RenderSepia(), RenderGrayscale(), RenderSepia()
+        ]
+        let request = try ImageNode.texture(input).applying(filters: filters)
+            .makeRenderRequest(profile: .stablePreview)
+        XCTAssertEqual(request.resourceEstimate.textureCount, 5)
+        let bytes = 2 * 32 * 24 * 8 + 3 * 16 * 12 * 8
+        XCTAssertEqual(request.resourceEstimate.totalBytes, bytes)
+        XCTAssertEqual(request.resourceEstimate.persistentBytes, 16 * 12 * 8)
+        XCTAssertFalse(request.withResourceBudget(.init(maximumTotalBytes: bytes - 1)).resourceAdmission.isAccepted)
+        XCTAssertTrue(request.withResourceBudget(.init(maximumTotalBytes: bytes, maximumTextureCount: 5)).resourceAdmission.isAccepted)
+        let original = try NeighborhoodTestImage.read(input)
+        let result = try request.renderTextureWithResourceReport()
+        XCTAssertEqual(result.output.width, 16)
+        XCTAssertEqual(result.output.height, 12)
+        XCTAssertEqual(result.report.observation.textureRequestCount, 5)
+        XCTAssertEqual(result.report.observation.allocationCount + result.report.observation.reuseCount, 5)
+
+        var reference = input
+        for filter in filters {
+            reference = try ImageNode.texture(reference).applying(filter).makeTexture(profile: .stablePreview)
+        }
+        XCTAssertEqual(try NeighborhoodTestImage.read(result.output), try NeighborhoodTestImage.read(reference))
+        let frame = try request.renderFrameWithResourceReport()
+        XCTAssertEqual(frame.report.observation.textureRequestCount, 5)
+        XCTAssertEqual(try NeighborhoodTestImage.read(frame.output.texture), try NeighborhoodTestImage.read(reference))
+        XCTAssertEqual(try NeighborhoodTestImage.read(input), original)
+    }
+
+    func testInteractiveLatencyDoesNotRotateNineRenderTargets() throws {
+        let input = try NeighborhoodTestImage(width: 32, height: 24, format: .rgba16Float).texture
+        let filters: [C7FilterProtocol] = [
+            RenderGrayscale(), RenderSepia(), RenderGrayscale(), RenderSepia(),
+            RenderGrayscale(), RenderSepia(), RenderGrayscale(), RenderSepia(), RenderGrayscale()
+        ]
+        let request = try ImageNode.texture(input).applying(filters: filters)
+            .makeRenderRequest(profile: .interactiveLatency)
+        let result = try request.renderTextureWithResourceReport()
+        XCTAssertEqual(result.report.observation.textureRequestCount, 9)
+        XCTAssertEqual(request.resourceEstimate.textureCount, 9)
+        XCTAssertEqual(result.output.width, 32)
+        XCTAssertEqual(result.output.height, 24)
+    }
+
+    func testStablePreviewDerivativeResizeAddsOneFinalTarget() throws {
+        let input = try NeighborhoodTestImage(width: 32, height: 24, format: .rgba16Float).texture
+        let derivative = ImageDerivativeSpec(
+            name: "governance-small", renderIntent: .delivery, sourceTier: .thumbnail,
+            semantic: RenderProfile.stablePreview.defaultDerivativeSpec.semantic,
+            outputSizePolicy: .exact(C7Size(width: 16, height: 12))
+        )
+        let request = try ImageNode.texture(input).applying(filters: [
+            RenderGrayscale(), RenderSepia(), RenderGrayscale(), RenderSepia()
+        ]).makeRenderRequest(profile: .stablePreview, derivative: derivative)
+        XCTAssertEqual(request.diagnostics.nodes.filter { $0.name == "DerivativeResize" }.count, 1)
+        XCTAssertEqual(request.resourceEstimate.textureCount, 3)
+        let result = try request.renderFrameWithResourceReport()
+        XCTAssertEqual(result.output.texture.width, 16)
+        XCTAssertEqual(result.output.texture.height, 12)
+        XCTAssertEqual(result.report.observation.textureRequestCount, 3)
+        var reference = input
+        let steps: [C7FilterProtocol] = [
+            RenderGrayscale(), RenderSepia(), RenderGrayscale(), RenderSepia(), C7Resize(width: 16, height: 12)
+        ]
+        for filter in steps {
+            reference = try HarbethIO(element: reference, filter: filter).output()
+        }
+        XCTAssertEqual(try NeighborhoodTestImage.read(result.output.texture), try NeighborhoodTestImage.read(reference))
+    }
+
+    func testPairIntervalsDoNotCrossDifferentDestinationUsage() throws {
+        let input = try NeighborhoodTestImage(width: 32, height: 24, format: .rgba16Float).texture
+        let filters: [C7FilterProtocol] = [
+            C7Resize(width: 16, height: 12), C7Flip(horizontal: true), C7Flip(horizontal: false),
+            RenderGrayscale(), RenderSepia(), RenderGrayscale()
+        ]
+        let request = try ImageNode.texture(input).applying(filters: filters).makeRenderRequest()
+        let result = try request.renderFrameWithResourceReport()
+        XCTAssertEqual(request.resourceEstimate.textureCount, 5)
+        XCTAssertEqual(result.report.observation.textureRequestCount, 5)
+        XCTAssertTrue(result.output.texture.usage.contains(.renderTarget))
+        var reference = input
+        for filter in filters { reference = try HarbethIO(element: reference, filter: filter).output() }
+        XCTAssertEqual(try NeighborhoodTestImage.read(result.output.texture), try NeighborhoodTestImage.read(reference))
+    }
 }

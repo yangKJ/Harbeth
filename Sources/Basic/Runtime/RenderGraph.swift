@@ -1109,6 +1109,8 @@ enum GraphOptimizer {
         }
         let lifecycleDecisions = makeLifecycleDecisions(stages: stages)
         let prewarmReservations = makePrewarmReservations(
+            stages: stages,
+            nodeDiagnostics: nodeDiagnostics,
             lifecycleDecisions: lifecycleDecisions,
             outputContract: outputContract,
             inputPixelFormat: inputPixelFormat
@@ -1241,37 +1243,30 @@ enum GraphOptimizer {
         max(size.width, 0) * max(size.height, 0) * bytesPerPixel(for: pixelFormat)
     }
 
-    private static func makePrewarmReservations(lifecycleDecisions: [RenderTextureLifecycleDecision], outputContract: RenderOutputContract, inputPixelFormat: PixelFormatContract) -> [RenderTextureReservation] {
+    private static func makePrewarmReservations(
+        stages: [RenderStage],
+        nodeDiagnostics: [RenderNodeDiagnostic],
+        lifecycleDecisions: [RenderTextureLifecycleDecision],
+        outputContract: RenderOutputContract,
+        inputPixelFormat: PixelFormatContract
+    ) -> [RenderTextureReservation] {
         var grouped: [String: (
             stageIndices: [Int],
             size: C7Size,
             pixelFormat: PixelFormatContract,
             reason: RenderTextureReservationReason
         )] = [:]
-        for decision in lifecycleDecisions {
-            let reason: RenderTextureReservationReason?
-            let pixelFormat: PixelFormatContract
+        for (stage, decision) in zip(stages, lifecycleDecisions) {
+            let reason: RenderTextureReservationReason
             switch decision.action {
-            case .reuseTransient:
-                reason = .transientReuse
-                pixelFormat = resolvedReservationPixelFormat(preferred: .preserveInput, fallback: inputPixelFormat)
-            case .allocatePersistentOutput:
-                reason = .persistentOutput
-                pixelFormat = resolvedReservationPixelFormat(
-                    preferred: outputContract.pixelFormat,
-                    fallback: inputPixelFormat
-                )
-            case .preserveForReadback:
-                reason = .readbackOutput
-                pixelFormat = resolvedReservationPixelFormat(
-                    preferred: outputContract.pixelFormat,
-                    fallback: inputPixelFormat
-                )
-            case .allocateTransient:
-                reason = nil
-                pixelFormat = resolvedReservationPixelFormat(preferred: .preserveInput, fallback: inputPixelFormat)
+            case .reuseTransient: reason = .transientReuse
+            case .allocatePersistentOutput: reason = .persistentOutput
+            case .preserveForReadback: reason = .readbackOutput
+            case .allocateTransient: continue
             }
-            guard let reason else { continue }
+            let terminal = stage.nodeIndices.last.flatMap { nodeDiagnostics.indices.contains($0) ? nodeDiagnostics[$0] : nil }
+            let pixelFormat = terminal?.writtenPixelFormat
+                ?? Self.pixelFormat(for: decision, outputContract: outputContract, inputPixelFormat: inputPixelFormat)
             let key = [reason.rawValue, "\(decision.size.width)x\(decision.size.height)", pixelFormat.fingerprint]
                 .joined(separator: "|")
             // 通过字典的可变访问原地追加，避免每次重建已有的阶段数组。
@@ -1405,7 +1400,7 @@ enum GraphOptimizer {
                         return filter.kernelDescriptor(inputSize: node.outputSize).resources.requiresDestinationTexture
                     },
                     containsLocalEffectComposite: stageNodes.contains(where: { $0.filter is MaskRegionBlend }),
-                    containsTransitionKernel: stageNodes.contains(where: { $0.filter is TransitionKernel }),
+                    containsTransitionKernel: stageNodes.contains(where: { $0.filter is TransitionKernel || $0.filter is BuiltinTransitionKernel }),
                     containsDerivativeResize: diagnostics.contains(where: { $0.name == "DerivativeResize" }),
                     temporaryTextureBytes: temporary.bytes,
                     temporaryTextureCount: temporary.count
@@ -1527,7 +1522,8 @@ enum GraphCompiler {
                     parameterSummary: [
                         "derivative": resolvedDerivative.name,
                         "policy": resolvedDerivative.outputSizePolicy.fingerprint,
-                    ]
+                    ],
+                    writtenPixelFormat: writtenFormat
                 )
             )
             finalNodes = nodes + [
@@ -1543,12 +1539,12 @@ enum GraphCompiler {
         } else {
             finalNodes = nodes
         }
-        // 双缓冲的目标只在最后一次写入时计入物理预算。图层末端缩放另占一个目标。
-        let plainLayers = compilationSource == .layerComposite && preparationCost.count == 0 && filters.allSatisfy { $0 is LayerComposite }
-        let linear = (compilationSource == .nodeGraph || compilationSource == .filtersPrimitive) && nodes.count == finalNodes.count
-        if profile.enablesDoubleBuffer, nodes.count > 2, plainLayers || linear,
-           nodes.allSatisfy({ !$0.breaksFusion }), filters.allSatisfy(RenderExecutionCompiler.supportsPairedTarget) {
-            for index in 0..<(nodes.count - 2) { nodeDiagnostics[index].sharesLaterTarget = true }
+        if profile.enablesDoubleBuffer, nodes.count > 2 {
+            let plainLayers = compilationSource == .layerComposite && preparationCost.count == 0
+                && filters.allSatisfy { $0 is LayerComposite }
+            if plainLayers || compilationSource == .nodeGraph || compilationSource == .filtersPrimitive {
+                markPairedTargets(nodes: nodes, hasDerivative: finalNodes.count != nodes.count, diagnostics: &nodeDiagnostics)
+            }
         }
         return RenderPlan(
             graph: RenderPlanGraph(graph: RenderGraph(nodes: finalNodes), nodeDiagnostics: nodeDiagnostics,
@@ -1569,6 +1565,33 @@ enum GraphCompiler {
             imageGraph: imageGraph,
             graphOptimizationDecisions: graphOptimizationDecisions
         )
+    }
+
+    /// 每个连续区间的末两次写入才各计一张物理纹理。缩放、专用目标和自定义命令均隔开区间。
+    private static func markPairedTargets(
+        nodes: [RenderNode], hasDerivative: Bool, diagnostics: inout [RenderNodeDiagnostic]
+    ) {
+        // 整链双缓冲可以预先合并 renderTarget 用途。分段路径沿用每步的真实描述符，不能跨用途复用。
+        if !hasDerivative, nodes.allSatisfy({ node in
+            guard !node.breaksFusion, let filter = node.filter else { return false }
+            return RenderExecutionCompiler.supportsPairedTarget(filter)
+        }) {
+            for index in 0..<(nodes.count - 2) { diagnostics[index].sharesLaterTarget = true }
+            return
+        }
+        var length = 0
+        var lastKind: RenderNodeKind?
+        for (index, node) in nodes.enumerated() {
+            guard !node.breaksFusion, node.kind == .compute || node.kind == .render,
+                  let filter = node.filter, filter.otherInputTextures.isEmpty,
+                  RenderExecutionCompiler.supportsPairedTarget(filter) else {
+                length = 0
+                continue
+            }
+            length = lastKind == node.kind ? length + 1 : 1
+            lastKind = node.kind
+            if length > 2 { diagnostics[index - 2].sharesLaterTarget = true }
+        }
     }
 
     private static func nodeKind(for filter: C7FilterProtocol) -> RenderNodeKind {

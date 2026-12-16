@@ -1778,7 +1778,7 @@ extension ImageNode: ImagePromise {
                     inputSize = C7Size(texture: texture)
                 }
                 plan = RenderExecutionCompiler.compile(
-                    filters: [try recipe.makeFilter()] + filters,
+                    filters: [try recipe.planningFilter()] + filters,
                     inputSize: inputSize,
                     profile: profile,
                     derivative: derivative ?? recipe.derivative,
@@ -1787,7 +1787,8 @@ extension ImageNode: ImagePromise {
                     sourceDescriptor: recipe.from.descriptor,
                     auxiliaryInputDescriptor: recipe.to.descriptor,
                     imageGraph: optimization.graph,
-                    graphOptimizationDecisions: optimization.decisions
+                    graphOptimizationDecisions: optimization.decisions,
+                    preparationCost: recipe.preparationCost
                 ).plan
             default:
                 let inputSize: C7Size
@@ -1882,7 +1883,7 @@ extension ImageNode: ImagePromise {
                 inputSize = C7Size(texture: texture)
             }
             plan = RenderExecutionCompiler.compile(
-                filters: [try recipe.makeFilter()],
+                filters: [try recipe.planningFilter()],
                 inputSize: inputSize,
                 profile: profile,
                 derivative: derivative ?? recipe.derivative,
@@ -1891,7 +1892,8 @@ extension ImageNode: ImagePromise {
                 sourceDescriptor: recipe.from.descriptor,
                 auxiliaryInputDescriptor: recipe.to.descriptor,
                 imageGraph: optimization.graph,
-                graphOptimizationDecisions: optimization.decisions
+                graphOptimizationDecisions: optimization.decisions,
+                preparationCost: recipe.preparationCost
             ).plan
         case .layerComposite(let recipe):
             plan = try recipe.makeRenderPlan(
@@ -2060,12 +2062,19 @@ extension ImageNode: ImagePromise {
             profile: profile, derivative: derivative, samplerDescriptorOverride: sampler, sources: sources
         )
         let primarySource = try resolvedPrimarySource()
+        let transitionIdentity: String?
+        if case .transition(let recipe) = storage {
+            let target = sources?.fingerprint(for: recipe.to) ?? recipe.to.resolutionFingerprint
+            transitionIdentity = [target, recipe.kernel.fingerprint, String(recipe.progress.bitPattern)].joined(separator: "|")
+        } else {
+            transitionIdentity = nil
+        }
         let filters = plan.diagnostics.nodes.filter { $0.name != "DerivativeResize" }.map { diagnostic in
             FilterRecipeDescriptor(
                 stableTypeID: diagnostic.name,
                 modifier: diagnostic.kind.rawValue,
                 parameterValues: diagnostic.parameterSummary.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" },
-                resourceIdentity: nil,
+                resourceIdentity: diagnostic.index == 0 ? transitionIdentity : nil,
                 otherInputTextureCount: 0,
                 pipelineFilterFingerprints: [],
                 finalFilterFingerprint: nil

@@ -83,6 +83,27 @@ final class RenderOutputContractRegressionTests: XCTestCase {
         XCTAssertEqual(rendered.attachment(index: 1)?.pixelFormat, .rgba8Unorm)
     }
 
+    func testPrewarmRespectsFormatChangeBeforeFinalResize() throws {
+        let source = try texture([128, 0, 0, 255], width: 64)
+        let probe = RenderOutputProbe(renderOutputContract: .init(pixelFormat: .rgba16Float), fragment: "basicFragment")
+        let derivative = ImageDerivativeSpec(
+            name: "small", renderIntent: .delivery, sourceTier: .thumbnail,
+            semantic: RenderProfile.stablePreview.defaultDerivativeSpec.semantic,
+            outputSizePolicy: .exact(C7Size(width: 23, height: 1))
+        )
+        let io = HarbethIO(element: source, filters: [probe, C7Flip(horizontal: true)])
+        let program = io.makeRenderProgram(input: source, derivative: derivative, sourceDescriptor: ImageSource.texture(source).descriptor)
+        let reservations = program.diagnostics.optimizationPlan.prewarmReservations
+        XCTAssertEqual(reservations.flatMap(\.stageIndices).count, 3)
+        XCTAssertTrue(reservations.allSatisfy { $0.pixelFormat.metalPixelFormat == .rgba16Float })
+        let pool = HarbethContext.shared.texturePool
+        pool.purgeAllTexturesSync()
+        defer { pool.purgeAllTexturesSync() }
+        io.prepareTextureLifecycle(for: program, inputPixelFormat: source.pixelFormat)
+        XCTAssertNotNil(pool.dequeueExactTexture(width: 23, height: 1, pixelFormat: .rgba16Float))
+        XCTAssertNil(pool.dequeueExactTexture(width: 23, height: 1, pixelFormat: .rgba8Unorm))
+    }
+
     func testSingleTextureOutputUsesRenderPixelFormat() throws {
         let source = try texture([128, 0, 0, 255])
         let probe = RenderOutputProbe(renderOutputContract: .init(pixelFormat: .rgba16Float), fragment: "basicFragment")
