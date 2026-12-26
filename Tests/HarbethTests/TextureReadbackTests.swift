@@ -465,7 +465,30 @@ final class TextureReadbackTests: XCTestCase {
         XCTAssertEqual(strategy.matrixContract, .bt601VideoRange)
         XCTAssertEqual(strategy.descriptor, "601VideoRange10Bit")
         XCTAssertEqual(strategy.destinationPixelFormat, .rgba16Float)
-        XCTAssertEqual(strategy.conversionOffset.x, -(64.0 / 1023.0), accuracy: 0.0001)
+        XCTAssertEqual(strategy.conversionOffset.x, -4096.0 / 65535, accuracy: 0.000001)
+        XCTAssertEqual(strategy.conversionOffset.y, -32768.0 / 65535, accuracy: 0.000001)
+    }
+
+    func testTenBitMatrixMatchesPackedBlackWhiteAndNeutralChroma() throws {
+        for full in [false, true] {
+            let format = full ? kCVPixelFormatType_420YpCbCr10BiPlanarFullRange : kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+            let buffer = try makePixelBuffer(
+                width: 8, height: 4, pixelFormatType: format, unavailableMessage: "缺少 10 位平面支持"
+            )
+            for key in [kCVImageBufferYCbCrMatrix_ITU_R_601_4, kCVImageBufferYCbCrMatrix_ITU_R_709_2,
+                        kCVImageBufferYCbCrMatrix_ITU_R_2020] {
+                CVBufferSetAttachment(buffer, kCVImageBufferYCbCrMatrixKey, key, .shouldPropagate)
+                let strategy = try XCTUnwrap(TextureLoader.makeYCbCrDecodeStrategy(
+                    for: buffer, bridgePlan: buffer.c7.makeTextureBridgePlan()
+                ))
+                for value in [Float(0), 0.5, 1] {
+                    let code = full ? value * 1023 : value * 876 + 64
+                    let yuv = SIMD3<Float>(code, 512, 512) * (64 / 65535) + strategy.conversionOffset
+                    let rgb = strategy.conversionMatrix.to_factor() * yuv
+                    for i in 0..<3 { XCTAssertEqual(rgb[i], value, accuracy: 0.00001) }
+                }
+            }
+        }
     }
 
     func test420TenBitBiPlanarDecodeContractTracksTenBitComponents() throws {

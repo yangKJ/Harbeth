@@ -16,6 +16,18 @@ enum PixelBufferPlaneEncoder {
     }
 
     static func encode(texture: MTLTexture, into buffer: CVPixelBuffer, colorSpace: ImageColorSpaceContract) throws {
+        guard let command = HarbethContext.shared.makeCommandBuffer() else { throw HarbethError.commandBuffer }
+        defer { HarbethContext.shared.recycleCommandBuffer(command) }
+        try encode(texture: texture, into: buffer, colorSpace: colorSpace, command: command)
+        try command.commitAndWaitUntilCompleted(identifier: "HarbethRGBToBiPlanar420")
+    }
+
+    static func encode(
+        texture: MTLTexture,
+        into buffer: CVPixelBuffer,
+        colorSpace: ImageColorSpaceContract,
+        command: MTLCommandBuffer
+    ) throws {
         let format = CVPixelBufferGetPixelFormatType(buffer)
         guard supports(format), texture.device === HarbethContext.shared.device,
               texture.width == CVPixelBufferGetWidth(buffer), texture.height == CVPixelBufferGetHeight(buffer),
@@ -37,11 +49,10 @@ enum PixelBufferPlaneEncoder {
             fullRange: fullRange ? 1 : 0
         )
         let pipeline = try Compute.makeComputePipelineState(with: "HarbethRGBToBiPlanar420")
-        guard let command = HarbethContext.shared.makeCommandBuffer(),
-              let encoder = command.makeComputeCommandEncoder() else {
-            throw HarbethError.makeComputeCommandEncoder
+        if let surface = texture.iosurface, planes.contains(where: { $0.texture.iosurface === surface }) {
+            throw HarbethError.configurationInvalid("输入和双平面目标不能共用底层存储。")
         }
-        defer { HarbethContext.shared.recycleCommandBuffer(command) }
+        guard let encoder = command.makeComputeCommandEncoder() else { throw HarbethError.makeComputeCommandEncoder }
         encoder.setComputePipelineState(pipeline)
         encoder.setTexture(texture, index: 0)
         encoder.setTexture(planes[0].texture, index: 1)
@@ -55,9 +66,8 @@ enum PixelBufferPlaneEncoder {
         )
         encoder.endEncoding()
         // CVMetalTexture与原缓冲必须一起活到GPU完成，不能只保留提取出的MTLTexture。
-        try withExtendedLifetime((planes, buffer)) {
-            try command.commitAndWaitUntilCompleted(identifier: "HarbethRGBToBiPlanar420")
-        }
+        let lifetime = HarbethUncheckedTransfer(value: (planes, buffer, texture))
+        command.addCompletedHandler { _ in withExtendedLifetime(lifetime.value) {} }
         buffer.c7.setColorSpaceAttachments(colorSpace)
         CVBufferSetAttachment(buffer, kCVImageBufferChromaLocationTopFieldKey, kCVImageBufferChromaLocation_Center, .shouldPropagate)
         CVBufferSetAttachment(
@@ -69,6 +79,30 @@ enum PixelBufferPlaneEncoder {
 }
 
 public extension RenderedFrame {
+    /// 将已编码的 BT.2020 HLG 或 PQ 原色帧写入宿主独占的同尺寸 P010 目标。
+    /// 不隐式转色或降精度。调用方负责提交命令，成功完成后才可发布目标。
+    func encodeP010(into buffer: CVPixelBuffer, commandBuffer: MTLCommandBuffer) throws {
+        let format = CVPixelBufferGetPixelFormatType(buffer)
+        guard commandBuffer.status == .notEnqueued, commandBuffer.device === texture.device,
+              texture.textureType == .type2D, texture.sampleCount == 1, !texture.isFramebufferOnly,
+              texture.usage.isEmpty || texture.usage.contains(.shaderRead),
+              texture.pixelFormat == .rgba16Float || texture.pixelFormat == .rgba32Float,
+              outputColorSpaceContract == .hdrPQ || outputColorSpaceContract == .hdrHLG,
+              alphaType == .alphaIsOne,
+              format == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+                || format == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange else {
+            throw HarbethError.configurationInvalid("P010 直写需要未提交的同设备命令、不透明浮点 HDR 帧与 10 位双平面目标。")
+        }
+        try PixelBufferPlaneEncoder.encode(
+            texture: texture,
+            into: buffer,
+            colorSpace: outputColorSpaceContract,
+            command: commandBuffer
+        )
+        lease?.retainUntilCompleted(by: commandBuffer)
+        commandBuffer.addCompletedHandler { [self] _ in withExtendedLifetime(self) {} }
+    }
+
     /// 在交付边界物化独立像素缓冲区；色彩变换和双平面打包均在GPU执行。
     /// 双平面格式不保留alpha，调用方必须明确允许舍弃或提供不透明帧。
     func makePixelBuffer(

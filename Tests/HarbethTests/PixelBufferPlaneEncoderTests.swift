@@ -85,6 +85,39 @@ final class PixelBufferPlaneEncoderTests: XCTestCase {
         #endif
     }
 
+    func testP010HostCommandPreservesLeaseAndRejectsInvalidFrames() throws {
+        #if targetEnvironment(simulator)
+        throw XCTSkip("模拟器不支持直接 P010 纹理桥接")
+        #else
+        let frame = try fixture(alpha: .alphaIsOne)
+        let target = try frame.makePixelBuffer(pixelFormatType: kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange)
+        let lowDepth = try frame.makePixelBuffer(pixelFormatType: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
+        let command = try XCTUnwrap(HarbethContext.shared.makeCommandBuffer())
+        defer { HarbethContext.shared.recycleCommandBuffer(command) }
+        let released = expectation(description: "归还输入租约")
+        var releaseCount = 0
+        let lease = TextureLease(texture: frame.texture) {
+            releaseCount += 1
+            released.fulfill()
+        }
+        let leased = RenderedFrame(
+            texture: frame.texture, outputColorSpaceContract: .hdrPQ, alphaType: .alphaIsOne,
+            profile: .exportQuality, generation: 0, identifier: "pq", lease: lease
+        )
+        XCTAssertThrowsError(try leased.encodeP010(into: lowDepth, commandBuffer: command))
+        XCTAssertThrowsError(try fixture(alpha: .premultiplied).encodeP010(into: target, commandBuffer: command))
+        try leased.encodeP010(into: target, commandBuffer: command)
+        XCTAssertEqual(command.status, .notEnqueued)
+        lease.release()
+        XCTAssertEqual(releaseCount, 0)
+        try command.commitAndWaitUntilCompleted(identifier: "直写 P010")
+        wait(for: [released], timeout: 2)
+        XCTAssertEqual(releaseCount, 1)
+        XCTAssertEqual(target.c7.contract.transferFunctionAttachment, .smpteSt2084PQ)
+        XCTAssertThrowsError(try frame.encodeP010(into: target, commandBuffer: command))
+        #endif
+    }
+
     func testHLGToPQOutputMatchesPlatformLinearColorValues() throws {
         #if targetEnvironment(simulator)
         throw XCTSkip("模拟器不支持直接P010纹理桥接")

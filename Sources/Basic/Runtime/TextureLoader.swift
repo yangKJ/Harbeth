@@ -509,48 +509,52 @@ extension TextureLoader {
             }
             return .rgba8Unorm
         }()
-        let lumaOffset: Float = isFullRange ? 0.0 : (isTenBitBiPlanar ? -(64.0 / 1023.0) : (-16.0 / 255.0))
-        let descriptorSuffix = isTenBitBiPlanar ? "10Bit" : ""
-        let conversionMatrix: Matrix3x3
+        let matrixContract: YCbCrDecodeMatrix
         let descriptor: String
-        if bridgePlan.contract.yCbCrMatrixAttachment == .ituR709_2 {
-            conversionMatrix = isFullRange ? Matrix3x3.Kernel.to709FullRange : Matrix3x3.Kernel.to709
-            descriptor = (isFullRange ? "709FullRange" : "709VideoRange") + descriptorSuffix
-            let matrixContract: YCbCrDecodeMatrix = isFullRange ? .bt709FullRange : .bt709VideoRange
-            return YCbCrDecodeStrategy(
-                layout: layout,
-                conversionMatrix: conversionMatrix,
-                conversionOffset: SIMD3<Float>(lumaOffset, -0.5, -0.5),
-                destinationPixelFormat: destinationPixelFormat,
-                descriptor: descriptor,
-                matrixContract: matrixContract
-            )
-        } else if bridgePlan.contract.yCbCrMatrixAttachment == .ituR2020 {
-            conversionMatrix = isFullRange ? Matrix3x3.Kernel.to2020FullRange : Matrix3x3.Kernel.to2020
-            descriptor = (isFullRange ? "2020FullRange" : "2020VideoRange") + descriptorSuffix
-            let matrixContract: YCbCrDecodeMatrix = isFullRange ? .bt2020FullRange : .bt2020VideoRange
-            return YCbCrDecodeStrategy(
-                layout: layout,
-                conversionMatrix: conversionMatrix,
-                conversionOffset: SIMD3<Float>(lumaOffset, -0.5, -0.5),
-                destinationPixelFormat: destinationPixelFormat,
-                descriptor: descriptor,
-                matrixContract: matrixContract
-            )
-        } else if isFullRange {
-            conversionMatrix = Matrix3x3.Kernel.to601FullRange
-            descriptor = "601FullRange" + descriptorSuffix
+        let kr: Float
+        let kb: Float
+        let eightBitMatrix: Matrix3x3
+        switch bridgePlan.contract.yCbCrMatrixAttachment {
+        case .ituR709_2:
+            matrixContract = isFullRange ? .bt709FullRange : .bt709VideoRange
+            descriptor = isFullRange ? "709FullRange" : "709VideoRange"
+            (kr, kb) = (0.2126, 0.0722)
+            eightBitMatrix = isFullRange ? Matrix3x3.Kernel.to709FullRange : Matrix3x3.Kernel.to709
+        case .ituR2020:
+            matrixContract = isFullRange ? .bt2020FullRange : .bt2020VideoRange
+            descriptor = isFullRange ? "2020FullRange" : "2020VideoRange"
+            (kr, kb) = (0.2627, 0.0593)
+            eightBitMatrix = isFullRange ? Matrix3x3.Kernel.to2020FullRange : Matrix3x3.Kernel.to2020
+        default:
+            matrixContract = isFullRange ? .bt601FullRange : .bt601VideoRange
+            descriptor = isFullRange ? "601FullRange" : "601VideoRange"
+            (kr, kb) = (0.299, 0.114)
+            eightBitMatrix = isFullRange ? Matrix3x3.Kernel.to601FullRange : Matrix3x3.Kernel.to601
+        }
+        let matrix: Matrix3x3
+        let offset: SIMD3<Float>
+        if isTenBitBiPlanar {
+            // 10 位数据左对齐在 R16 / RG16 中，采样值是码值 × 64 / 65535。
+            // 视频范围的亮度跨度为 876，色差跨度为 896，不能沿用 8 位矩阵。
+            let scale: Float = 65535 / 64
+            let y = scale / (isFullRange ? 1023 : 876)
+            let c = scale / (isFullRange ? 1023 : 896)
+            let kg = 1 - kr - kb
+            let cb = 2 * (1 - kb) * c
+            let cr = 2 * (1 - kr) * c
+            matrix = Matrix3x3(values: [y, y, y, 0, -kb * cb / kg, cb, cr, -kr * cr / kg, 0])
+            offset = SIMD3<Float>(isFullRange ? 0 : -64 / scale, -512 / scale, -512 / scale)
         } else {
-            conversionMatrix = Matrix3x3.Kernel.to601
-            descriptor = "601VideoRange" + descriptorSuffix
+            matrix = eightBitMatrix
+            offset = SIMD3<Float>(isFullRange ? 0 : -16 / 255, -0.5, -0.5)
         }
         return YCbCrDecodeStrategy(
             layout: layout,
-            conversionMatrix: conversionMatrix,
-            conversionOffset: SIMD3<Float>(lumaOffset, -0.5, -0.5),
+            conversionMatrix: matrix,
+            conversionOffset: offset,
             destinationPixelFormat: destinationPixelFormat,
-            descriptor: descriptor,
-            matrixContract: isFullRange ? .bt601FullRange : .bt601VideoRange
+            descriptor: descriptor + (isTenBitBiPlanar ? "10Bit" : ""),
+            matrixContract: matrixContract
         )
     }
 

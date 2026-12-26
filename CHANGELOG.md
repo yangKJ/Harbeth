@@ -8,6 +8,16 @@ Harbeth 的公开变更按时间倒序记录，格式遵循 [Keep a Changelog](h
 
 > Target: Harbeth 3.0.0. This is a breaking upgrade from 2.x; read the [3.0 migration guide](docs/MIGRATION_3_CN.md) before adopting it.
 
+### 2026-12-26
+
+#### Added
+
+- 浮点 BT.2020 HLG 和 PQ 帧可通过 `RenderedFrame.encodeP010` 在宿主命令缓冲区直接写入同尺寸 10 位双平面目标，输入租约保留到 GPU 完成。
+
+#### Fixed
+
+- 10 位双平面输入按实际的高位对齐方式、亮度跨度和色差中心解码，修复视频范围白位偏低及灰阶偏移。
+
 ### 2026-12-17
 
 #### Added
