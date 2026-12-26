@@ -104,12 +104,15 @@ static inline float3 harbethLinearToHLG(float3 color) {
     );
 }
 
-kernel void C7RGBTransferConversion(texture2d<half, access::write> outputTexture [[texture(0)]],
-                                    texture2d<half, access::read> inputTexture [[texture(1)]],
+kernel void C7RGBTransferConversion(texture2d<float, access::write> outputTexture [[texture(0)]],
+                                    texture2d<float, access::read> inputTexture [[texture(1)]],
                                     constant float *mode [[buffer(0)]],
                                     uint2 grid [[thread_position_in_grid]]) {
-    const half4 input = inputTexture.read(grid);
-    const float3 rgb = float3(input.rgb);
+    if (grid.x >= outputTexture.get_width() || grid.y >= outputTexture.get_height()) return;
+    // PQ 极暗部的线性值可能小于半浮点最小正数，选用 Float32 工作面时须完整保留。
+    const bool pq = *mode >= 1.5f && *mode < 3.5f;
+    const float4 input = inputTexture.read(grid);
+    const float3 rgb = pq ? input.rgb : float3(half3(input.rgb));
     float3 outputRGB;
     if (*mode < 0.5) {
         outputRGB = harbethSRGBToLinear(rgb);
@@ -125,5 +128,6 @@ kernel void C7RGBTransferConversion(texture2d<half, access::write> outputTexture
         outputRGB = harbethLinearToHLG(rgb);
     }
 
-    outputTexture.write(half4(half3(outputRGB), input.a), grid);
+    const float4 result = float4(outputRGB, input.a);
+    outputTexture.write(pq ? result : float4(half4(result)), grid);
 }

@@ -134,6 +134,22 @@ final class FilterPrimitiveCoverageTests: XCTestCase {
         XCTAssertEqual(try rgba16FloatPixels(in: output), [0, 0, 0, 0])
     }
 
+    func testPQNearBlackSurvivesAnExplicitFloat32LinearWorkingSurface() throws {
+        let source = try makeRGBA16FloatTexture(width: 1, pixels: [1 / 876, 2 / 876, 3 / 876, 1])
+        var decode = HarbethIO(element: source, filter: C7RGBTransferConversion(mode: .pqToLinear))
+        decode.bufferPixelFormat = .rgba32Float
+        let linear: MTLTexture = try decode.output()
+        XCTAssertEqual(linear.pixelFormat, .rgba32Float)
+        var encode = HarbethIO(element: linear, filter: C7RGBTransferConversion(mode: .linearToPQ))
+        encode.bufferPixelFormat = .rgba16Float
+        let output: MTLTexture = try encode.output()
+        let samples = try rgba16FloatPixels(in: output)
+        for channel in 0..<3 {
+            XCTAssertEqual(samples[channel], Float(channel + 1) / 876, accuracy: 0.00005)
+        }
+        XCTAssertEqual(samples[3], 1)
+    }
+
     func testPQAndHLGTransferRoundTripPreservesSignedValuesAndAlpha() throws {
         let source = try makeRGBA16FloatTexture(width: 1, pixels: [-0.02, 0.18, 0.75, 0.35])
         for pair in [(C7RGBTransferConversion.Mode.pqToLinear, C7RGBTransferConversion.Mode.linearToPQ),
