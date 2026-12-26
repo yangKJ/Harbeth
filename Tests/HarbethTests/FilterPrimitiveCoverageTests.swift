@@ -1,7 +1,7 @@
 import Metal
 import CoreGraphics
 import XCTest
-@testable import Harbeth
+@_spi(PerformanceMeasurement) @testable import Harbeth
 
 final class FilterPrimitiveCoverageTests: XCTestCase {
 
@@ -133,6 +133,38 @@ final class FilterPrimitiveCoverageTests: XCTestCase {
 
         XCTAssertEqual(try rgba16FloatPixels(in: output), [0, 0, 0, 0])
     }
+
+    #if os(macOS)
+    func testHostComputeSamplesPreserveRenderedPixelsAndRejectInvalidSlots() throws {
+        let device = HarbethContext.shared.device
+        guard device.supportsCounterSampling(.atStageBoundary),
+              let timestamps = device.counterSets?.first(where: { $0.name == MTLCommonCounterSet.timestamp.rawValue }) else {
+            throw XCTSkip("当前设备不支持计算阶段时间戳")
+        }
+        let sample = MTLCounterSampleBufferDescriptor()
+        sample.counterSet = timestamps
+        sample.sampleCount = 2
+        sample.storageMode = .shared
+        let buffer = try device.makeCounterSampleBuffer(descriptor: sample)
+        let pass = MTLComputePassDescriptor()
+        pass.sampleBufferAttachments[0].sampleBuffer = buffer
+        pass.sampleBufferAttachments[0].startOfEncoderSampleIndex = 0
+        pass.sampleBufferAttachments[0].endOfEncoderSampleIndex = 0
+        let command = try XCTUnwrap(device.makeCommandQueue()?.makeCommandBuffer())
+        let input = try makeRGBA16FloatTexture(width: 1, pixels: [0.5, 0.25, 0.125, 1])
+        let output = try makeRGBA16FloatTexture(width: 1, pixels: [0, 0, 0, 0])
+        let filter = C7Exposure(exposure: -1)
+        XCTAssertThrowsError(try filter.encodeSampledCompute(from: input, to: output, into: command, descriptor: pass))
+        pass.sampleBufferAttachments[0].endOfEncoderSampleIndex = 1
+        _ = try filter.encodeSampledCompute(from: input, to: output, into: command, descriptor: pass)
+        try command.commitAndWaitUntilCompleted(identifier: "计量普通计算阶段")
+        XCTAssertEqual(try rgba16FloatPixels(in: output), [0.25, 0.125, 0.0625, 1])
+        let data = try XCTUnwrap(buffer.resolveCounterRange(0..<2))
+        let times = data.withUnsafeBytes { Array($0.bindMemory(to: UInt64.self)) }
+        XCTAssertEqual(times.count, 2)
+        XCTAssertGreaterThan(try XCTUnwrap(times.last), try XCTUnwrap(times.first))
+    }
+    #endif
 
     func testPQNearBlackSurvivesAnExplicitFloat32LinearWorkingSurface() throws {
         let source = try makeRGBA16FloatTexture(width: 1, pixels: [1 / 876, 2 / 876, 3 / 876, 1])

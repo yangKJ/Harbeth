@@ -11,6 +11,35 @@
 import Foundation
 @preconcurrency import MetalKit
 
+#if os(macOS)
+extension C7FilterProtocol {
+    /// 离线采样仅支持单个普通计算阶段。调用方持有采样缓冲区并负责提交命令。
+    @_spi(PerformanceMeasurement)
+    public func encodeSampledCompute(
+        from source: MTLTexture, to destination: MTLTexture,
+        into command: MTLCommandBuffer, descriptor: MTLComputePassDescriptor
+    ) throws -> MTLTexture {
+        guard case .compute(let kernel) = resolvedModifierDescription,
+              !(self is C7FilterPipelineProtocol), !(self is ImageRegionTransform),
+              !(self is C7Resize), !(self is C7LanczosResize), !(self is TemporaryTextureRequirementProviding),
+              command.status == .notEnqueued, command.device === source.device, command.device === destination.device,
+              command.device.supportsCounterSampling(.atStageBoundary),
+              let attachment = descriptor.sampleBufferAttachments[0],
+              let samples = attachment.sampleBuffer, samples.device === command.device,
+              (0..<samples.sampleCount).contains(attachment.startOfEncoderSampleIndex),
+              (0..<samples.sampleCount).contains(attachment.endOfEncoderSampleIndex),
+              attachment.startOfEncoderSampleIndex != attachment.endOfEncoderSampleIndex else {
+            throw HarbethError.configurationInvalid("计算阶段或 GPU 计量设置不受支持。")
+        }
+        try (self as? GeometryParameterValidating)?.validateGeometryParameters(inputSize: C7Size(texture: source))
+        return try Compute.drawing(
+            with: kernel, commandBuffer: command, textures: [destination, source] + otherInputTextures, filter: self,
+            makeEncoder: { $0.makeComputeCommandEncoder(descriptor: descriptor) }
+        )
+    }
+}
+#endif
+
 struct Compute {
     /// Create a parallel computation pipeline.
     /// Performance intensive operations should not be invoked frequently
@@ -101,7 +130,8 @@ struct Compute {
         with kernel: String,
         commandBuffer: MTLCommandBuffer,
         textures: [MTLTexture],
-        filter: C7FilterProtocol
+        filter: C7FilterProtocol,
+        makeEncoder: (MTLCommandBuffer) -> MTLComputeCommandEncoder? = { $0.makeComputeCommandEncoder() }
     ) throws -> MTLTexture {
         let descriptor = filter.kernelDescriptor(inputSize: textures.count > 1 ? C7Size(texture: textures[1]) : nil)
         let identity = pipelineIdentity(identity: descriptor.functionIdentity, textures: textures, filter: filter)
@@ -114,7 +144,7 @@ struct Compute {
            let output = try LanczosResampling.encode(commandBuffer: commandBuffer, textures: textures, descriptor: descriptor) { return output }
         if filter is TemporaryTextureRequirementProviding, let output = try OutlineFlatClassification.encode(commandBuffer: commandBuffer, textures: textures, descriptor: descriptor, identity: identity) { return output }
         // 管线可能因缺失函数抛错，成功后才创建需要显式结束的编码器。
-        guard let computeEncoder = commandBuffer.makeComputeCommandEncoder() else {
+        guard let computeEncoder = makeEncoder(commandBuffer) else {
             throw HarbethError.makeComputeCommandEncoder
         }
         return try encoding(
