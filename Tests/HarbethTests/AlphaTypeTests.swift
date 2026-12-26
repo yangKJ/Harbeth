@@ -5,6 +5,25 @@ import CoreGraphics
 
 final class AlphaTypeTests: XCTestCase {
 
+    func testTransferBeforeExplicitPremultiplicationUsesStraightColor() {
+        for mode: C7RGBTransferConversion.Mode in [.linearToSRGB, .linearToHLG, .linearToPQ] {
+            let curve = C7RGBTransferConversion(mode: mode)
+            let chain: [C7FilterProtocol] = [curve, C7PremultiplyAlpha()]
+            let plan = FilterAlphaPlan(filters: chain, inputType: .premultiplied)
+            XCTAssertEqual(plan.filters.count, 3)
+            XCTAssertTrue(plan.filters.first is C7UnpremultiplyAlpha)
+            XCTAssertEqual((plan.filters.dropFirst().first as? C7RGBTransferConversion)?.mode, mode)
+            XCTAssertTrue(plan.filters.last is C7PremultiplyAlpha)
+            XCTAssertEqual(plan.outputType, .premultiplied)
+            for source: AlphaType in [.nonPremultiplied, .alphaIsOne] {
+                XCTAssertEqual(FilterAlphaPlan(filters: chain, inputType: source).filters.count, 2)
+            }
+            let single = FilterAlphaPlan(filters: [curve], inputType: .premultiplied)
+            XCTAssertEqual(single.filters.count, 1)
+            XCTAssertEqual(single.outputType, .premultiplied)
+        }
+    }
+
     func testCGImageAlphaTypeInferenceRecognizesPremultiplied() throws {
         let image = try makeCGImage(alphaInfo: .premultipliedLast)
         XCTAssertEqual(image.c7.alphaType, .premultiplied)
