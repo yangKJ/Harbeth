@@ -5,6 +5,7 @@
 //  Created by Condy on 2026/6/22.
 //
 
+import CryptoKit
 import Foundation
 import Metal
 import simd
@@ -137,7 +138,8 @@ public struct KernelParameterBinding: Sendable, Codable, Equatable, Hashable {
     public func reusingBuffer() -> Self {
         guard stage == .compute, value.byteCount > 4_096, reusableBuffer == nil else { return self }
         var binding = self
-        binding.reusableBuffer = KernelParameterBufferReference()
+        // 名称、索引与数值均不可变，准备时一并冻结标识，后续不再逐帧散列长表。
+        binding.reusableBuffer = KernelParameterBufferReference(fingerprint: fingerprint)
         return binding
     }
 
@@ -154,26 +156,57 @@ public struct KernelParameterBinding: Sendable, Codable, Equatable, Hashable {
         hasher.combine(required)
     }
 
+    // 短参数保留原格式。长表只缩短绑定的缓存身份，值本身、编码和 GPU 上传仍使用完整数据。
+    private var boundValueFingerprint: String {
+        guard value.byteCount > 64 else { return value.fingerprint }
+        switch value {
+        case .bytes(let bytes, let type):
+            return bytes.withUnsafeBytes { Self.digest($0, kind: "bytes:\(type.rawValue)") }
+        case .floatArray(let floats):
+            // 与值指纹相同，逐位保留 Float32 的小端表示，包括正负零和 NaN 载荷。
+            #if _endian(little)
+            return floats.withUnsafeBytes { Self.digest($0, kind: "floatArrayBitsLE") }
+            #else
+            let words = floats.map { $0.bitPattern.littleEndian }
+            return words.withUnsafeBytes { Self.digest($0, kind: "floatArrayBitsLE") }
+            #endif
+        default:
+            return value.fingerprint
+        }
+    }
+
+    private static func digest(_ bytes: UnsafeRawBufferPointer, kind: String) -> String {
+        var hash = SHA256()
+        hash.update(bufferPointer: bytes)
+        return "\(kind):\(bytes.count):sha256:\(Data(hash.finalize()).base64EncodedString())"
+    }
+
     func parameterBuffer(on device: MTLDevice, make: () -> MTLBuffer?) -> MTLBuffer? {
         guard let reusableBuffer else { return make() }
         return reusableBuffer.resolve(on: device, make: make)
     }
 
     public var fingerprint: String {
-        [
+        if let reusableBuffer { return reusableBuffer.fingerprint }
+        return [
             "binding=\(name)",
             "index=\(index)",
             "stage=\(stage.rawValue)",
             "type=\(value.argumentDataType.rawValue)",
             "required=\(required ? 1 : 0)",
-            "value=\(value.fingerprint)"
+            "value=\(boundValueFingerprint)"
         ].joined(separator: "|")
     }
 }
 
 private final class KernelParameterBufferReference: @unchecked Sendable {
+    let fingerprint: String
     private let lock = NSLock()
     private var buffer: MTLBuffer?
+
+    init(fingerprint: String) {
+        self.fingerprint = fingerprint
+    }
 
     func resolve(on device: MTLDevice, make: () -> MTLBuffer?) -> MTLBuffer? {
         lock.withLock {

@@ -8,6 +8,12 @@ Harbeth 的公开变更按时间倒序记录，格式遵循 [Keep a Changelog](h
 
 > Target: Harbeth 3.0.0. This is a breaking upgrade from 2.x; read the [3.0 migration guide](docs/MIGRATION_3_CN.md) before adopting it.
 
+### 2026-12-27
+
+#### Fixed
+
+- 大于 64 字节的原始参数和浮点数组在绑定缓存键中使用完整内容摘要，避免长表在执行计划中反复展开。旧缓存按新键重建，短参数格式、序列化数值和 GPU 输入保持不变。
+
 ### 2026-12-26
 
 #### Added

@@ -27,6 +27,49 @@ final class ParameterIdentityRegressionTests: XCTestCase {
                           KernelParameterBindingValue.bytes([1, 2], dataType: .int).fingerprint)
     }
 
+    func testLongBindingsKeepFullPayloadAndBoundOnlyTheCacheIdentity() throws {
+        func binding(_ value: KernelParameterBindingValue) -> KernelParameterBinding {
+            KernelParameterBinding(name: "table", index: 0, stage: .compute, value: value)
+        }
+
+        for size in [0, 64, 65, 8192, 103_840] {
+            let bytes = (0..<size).map { UInt8(truncatingIfNeeded: $0) }
+            let raw = KernelParameterBindingValue.bytes(bytes, dataType: .floatArray)
+            let original = binding(raw)
+            let oldValue = "bytes:floatArray:\(size):\(Data(bytes).base64EncodedString())"
+            XCTAssertEqual(raw.fingerprint, oldValue)
+            if size <= 64 {
+                XCTAssertTrue(original.fingerprint.hasSuffix("value=" + oldValue))
+            } else {
+                XCTAssertTrue(original.fingerprint.contains("bytes:floatArray:\(size):sha256:"))
+                XCTAssertLessThan(original.fingerprint.count, 256)
+                for index in [0, size / 2, size - 1] {
+                    var changed = bytes
+                    changed[index] ^= 1
+                    XCTAssertNotEqual(original.fingerprint, binding(.bytes(changed, dataType: .floatArray)).fingerprint)
+                }
+                XCTAssertNotEqual(original.fingerprint, binding(.bytes(bytes, dataType: .float4)).fingerprint)
+            }
+            let encoded = try JSONEncoder().encode(original.reusingBuffer())
+            let decoded = try JSONDecoder().decode(KernelParameterBinding.self, from: encoded)
+            XCTAssertEqual(decoded, original)
+            XCTAssertEqual(decoded.value, raw)
+            XCTAssertEqual(decoded.fingerprint, original.fingerprint)
+            XCTAssertEqual(original.reusingBuffer().fingerprint, original.fingerprint)
+            XCTAssertFalse(String(decoding: encoded, as: UTF8.self).contains("sha256:"))
+        }
+
+        let small = [Float](repeating: 0.25, count: 16)
+        XCTAssertTrue(binding(.floatArray(small)).fingerprint.hasSuffix("value=" + KernelParameterBindingValue.floatArray(small).fingerprint))
+        func last(_ bits: UInt32) -> String {
+            binding(.floatArray(small + [Float(bitPattern: bits)])).fingerprint
+        }
+        XCTAssertLessThan(last(0).count, 256)
+        XCTAssertNotEqual(last(0), last(0x8000_0000))
+        XCTAssertNotEqual(last(0x7fc0_0001), last(0x7fc0_0002))
+        XCTAssertNotEqual(last(Float(0.25).bitPattern), last(Float(0.25).nextUp.bitPattern))
+    }
+
     func testPersistentCacheTracksScalarAndTypedVectorPixels() throws {
         let source = try NeighborhoodTestImage.make(width: 1, height: 1, values: [0, 0, 0, 1], format: .rgba32Float)
         for value: Float in [1e-7, 4e-7, 1e-7] {
@@ -50,6 +93,10 @@ final class ParameterIdentityRegressionTests: XCTestCase {
             constant float4 &color [[buffer(0)]], uint2 p [[thread_position_in_grid]]) {
             if (p.x < out.get_width() && p.y < out.get_height()) out.write(color, p);
         }
+        kernel void parameterIdentityTail(texture2d<float, access::write> out [[texture(0)]],
+            constant float *values [[buffer(0)]], uint2 p [[thread_position_in_grid]]) {
+            if (p.x < out.get_width() && p.y < out.get_height()) out.write(float4(values[2047], 0.25, 0.75, 1), p);
+        }
         """, options: nil)
         XCTAssertTrue(Device.registerExternalLibraryProvider(IdentityBytesLibrary(library: library)))
         let source = try NeighborhoodTestImage.make(width: 1, height: 1, values: [0, 0, 0, 1], format: .rgba32Float)
@@ -62,6 +109,16 @@ final class ParameterIdentityRegressionTests: XCTestCase {
                 let payload = filter.kernelParameterBindings[0].value
                 XCTAssertEqual(try JSONDecoder().decode(KernelParameterBindingValue.self, from: JSONEncoder().encode(payload)), payload)
             }
+        }
+
+        // 两份 8 KiB 参数仅最后一个浮点数不同，交替命中时也不能复用另一份结果。
+        for tail: Float in [0.25, 0.75, 0.25] {
+            var values = Array(repeating: Float.zero, count: 2048)
+            values[2047] = tail
+            let filter = BytesIdentityFilter(bytes: values.withUnsafeBytes { Array($0) }, kernel: "parameterIdentityTail")
+            let result = try cached(source, filter)
+            XCTAssertEqual(result, [tail, 0.25, 0.75, 1])
+            XCTAssertEqual(result, try transient(source, filter))
         }
     }
 
@@ -80,7 +137,8 @@ private struct ScalarIdentityFilter: C7FilterProtocol {
 }
 private struct BytesIdentityFilter: C7FilterProtocol {
     let bytes: [UInt8]
-    var modifier: ModifierEnum { .compute(kernel: "parameterIdentityBytes") }
+    var kernel = "parameterIdentityBytes"
+    var modifier: ModifierEnum { .compute(kernel: kernel) }
     var kernelParameterBindings: [KernelParameterBinding] {
         [.init(name: "color", index: 0, stage: .compute, value: .bytes(bytes, dataType: .float4))]
     }
